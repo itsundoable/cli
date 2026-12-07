@@ -131,7 +131,7 @@ impl Config {
                 s += &format!("url = {u:?}\n");
             }
         }
-        s += "\n[cloud]\n# After `undo login`: savepoint details show in the dashboard, and each savepoint is\n# encrypted on this machine and copied offsite. Undoable only ever sees ciphertext.\n";
+        s += "\n[cloud]\n# After `undo login`: savepoint details show in the dashboard, and each savepoint is\n# encrypted on this machine and copied offsite.\n";
         if let Some(p) = &self.cloud.project {
             s += &format!("project = {p:?}\n");
         }

@@ -53,17 +53,17 @@ Bump `version` in `Cargo.toml` (run `cargo build` so `Cargo.lock` follows), comm
 | Env files | a copy of each file in `[env] files` | each file is written back. A file that did not exist then is removed. Values are never printed. |
 | SQLite | SQLite online backup, safe while the app runs | the backup is restored, then rows created after the savepoint are copied in, so new signups are kept. Pass `--exact` to drop them. |
 | Postgres | `pg_dump` in custom format | tables with a primary key are copied aside, the dump is restored with `pg_restore --clean` in one transaction, then rows created since are put back (`ON CONFLICT DO NOTHING`, foreign keys retried in any order, sequences moved forward). Pass `--exact` to drop them. Needs `psql`. |
-| DNS, infra | not yet | coming with the hosted version |
+| DNS, infra | not yet | coming soon |
 
 Every `undo to` first saves the present as an automatic savepoint, so going back can itself be undone. The last line tells you how.
 
 ## Automatic
 
-`undo init` sets up everything people on Reddit and Hacker News asked for after an agent wiped their data, so nobody has to remember anything:
+`undo init` sets up everything, so nobody has to remember anything:
 
 1. **A savepoint before every risky agent command.** It installs a hook into Claude Code (`.claude/settings.json`, PreToolUse on shell and MCP tools, plus a savepoint when a session starts) and Cursor (`.cursor/hooks.json`, before shell and MCP calls), and a short block in `AGENTS.md` for Codex and other agents. `undo guard` reads each command: SQL that drops, truncates, deletes or alters, migrations, `rm -rf`, `git reset --hard`, writes to `.env` get a savepoint first and then run. Things a savepoint cannot take back (force push, `terraform destroy`, `DROP DATABASE`, `kubectl delete`, deleting cloud resources) also get a savepoint, then the agent has to ask you. Everything else runs untouched, and outside an Undoable project the hook does nothing.
-2. **Offsite copies the agent cannot delete.** After `undo login`, each savepoint is packed (with a git bundle of its code), encrypted on your machine with XChaCha20 Poly1305 and a key that never leaves it (`~/.config/undoable/key`), and uploaded in the background. The server only stores ciphertext, in a bucket where objects are locked for 30 days, and its API has no delete or overwrite. `undo pull` brings them back on any machine, and `undo to <id>` fetches a missing savepoint by itself. Back up the key with `undo key` and restore it with `undo key import`.
-3. **Daily savepoint with a tested restore.** A crontab line runs `undo daily` every night: a fresh savepoint, its offsite copy, and `undo verify`, which checks that every layer can really be restored (git objects present, env keys intact, SQLite `integrity_check` and row counts, `pg_restore --list`, and the offsite copy downloads and decrypts). Results show in the dashboard.
+2. **Offsite copies.** After `undo login`, each savepoint is encrypted on your machine and copied offsite in the background. `undo pull` brings them back on any machine, and `undo to <id>` fetches a missing savepoint by itself. Back up your key with `undo key` and restore it with `undo key import`.
+3. **Daily savepoint with a tested restore.** A crontab line runs `undo daily` every night: a fresh savepoint, its offsite copy, and `undo verify`, which checks that every layer can really be restored. Results show in the dashboard.
 4. **New rows survive going back**, for SQLite and Postgres.
 
 Set `UNDOABLE_NO_SCHEDULE=1` before `undo init` to skip the crontab, or `undo schedule off` later.
@@ -91,7 +91,7 @@ Set `UNDOABLE_NO_SCHEDULE=1` before `undo init` to skip the crontab, or `undo sc
 
 ## Dashboard
 
-After `undo login`, every savepoint also appears at https://undoable.pages.dev/dashboard. On the Team plan, projects shared with your team appear for everyone in it, and `undo to` is recorded in the team audit log. Full docs: https://undoable.pages.dev/docs. Only details are sent: id, message, who made it, time, layer names, file and row counts, table names and env file names. Never file contents, database rows or env values. Turn it off per project with `[cloud] sync = false` in undoable.toml, and set the dashboard project name with `[cloud] project = "name"`. `UNDOABLE_API` points the CLI at another server, for example a local one.
+After `undo login`, every savepoint also appears at https://undoable.pages.dev/dashboard. On the Team plan, projects shared with your team appear for everyone in it, and `undo to` is recorded in the team audit log. Full docs: https://undoable.pages.dev/docs. Only details are sent: id, message, who made it, time, layer names, file and row counts, table names and env file names. Never file contents, database rows or env values. Turn it off per project with `[cloud] sync = false` in undoable.toml, and set the dashboard project name with `[cloud] project = "name"`.
 
 ## For agents
 
@@ -101,7 +101,7 @@ After `undo login`, every savepoint also appears at https://undoable.pages.dev/d
 
 Savepoints live in `.undoable/savepoints/<id>/` with a `savepoint.json` manifest. The folder ignores itself in git. Files are written once and made read only. There is no delete command. Code snapshots are git objects kept alive by `refs/undoable/<id>`.
 
-Without `undo login`, savepoints sit on the same machine as the app, so they protect against mistakes, not against losing the machine. With it, the encrypted offsite copies cover that too. Offsite copies are limited to 95 MB per savepoint for now. The Free plan includes 2 GB per account, Pro 100 GB and Team 1 TB (upgrade at https://undoable.pages.dev/dashboard/billing). When the vault is full, new copies pause and nothing is charged.
+Without `undo login`, savepoints sit on the same machine as the app, so they protect against mistakes, not against losing the machine. With it, the encrypted offsite copies cover that too. Plans and limits: https://undoable.pages.dev/#pricing.
 
 ## Development
 

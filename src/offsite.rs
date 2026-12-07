@@ -1,9 +1,7 @@
 //! Offsite copies of savepoints, so a savepoint survives the machine (or the agent) that made it.
 //!
-//! Each savepoint is packed (its folder plus a git bundle of its code), encrypted on this machine
-//! with XChaCha20-Poly1305 and a key that never leaves it, and uploaded to the Undoable dashboard,
-//! which keeps it in object storage that cannot be overwritten or deleted through the API.
-//! Undoable's servers only ever see ciphertext.
+//! Each savepoint is packed, encrypted on this machine with a key that never leaves it, and
+//! uploaded. Only encrypted data leaves the machine.
 
 use crate::cloud::{self, Credentials};
 use crate::store::{self, Layer, Project};
@@ -20,7 +18,7 @@ use std::time::Duration;
 
 const MAGIC: &[u8] = b"UNDOENC1";
 const BUNDLE: &str = "_code.bundle";
-/// Cloudflare refuses request bodies over 100 MB.
+/// Largest offsite copy accepted.
 const MAX_BYTES: usize = 95 * 1024 * 1024;
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -236,7 +234,7 @@ fn upload(creds: &Credentials, project: &Project, id: &str) -> Result<usize> {
     let body = seal_savepoint(project, id)?;
     if body.len() > MAX_BYTES {
         bail!(
-            "{id} is {} MB, over the 95 MB offsite limit for now",
+            "{id} is {} MB, too big to copy offsite for now",
             body.len() / 1_048_576
         );
     }
