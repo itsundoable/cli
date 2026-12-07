@@ -56,7 +56,8 @@ fn check(project: &Project, sp: &Savepoint) -> Vec<(String, Result<String>)> {
                 Ok(format!("{} files intact", files.len()))
             })(),
             Layer::Sqlite { file, tables, .. } => (|| {
-                let conn = sqlite::open_ro(&dir.join(file))?;
+                let snap = sqlite::Snapshot::open(&dir.join(file))?;
+                let conn = sqlite::open_ro(snap.path())?;
                 let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
                 if ok != "ok" {
                     bail!("integrity check: {ok}");

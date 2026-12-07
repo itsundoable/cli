@@ -1,7 +1,7 @@
 //! Offsite copies of savepoints, so a savepoint survives the machine (or the agent) that made it.
 //!
-//! Each savepoint is packed, encrypted on this machine with a key that never leaves it, and
-//! uploaded. Only encrypted data leaves the machine.
+//! Each savepoint is packed, compressed, encrypted on this machine with a key that never leaves
+//! it, and uploaded. Only encrypted data leaves the machine.
 
 use crate::cloud::{self, Credentials};
 use crate::store::{self, Layer, Project};
@@ -11,12 +11,16 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::Deserialize;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const MAGIC: &[u8] = b"UNDOENC1";
+/// v1: encrypted pack. v2: compressed, then encrypted, with the version bound to the ciphertext.
+const MAGIC_V1: &[u8] = b"UNDOENC1";
+const MAGIC: &[u8] = b"UNDOENC2";
+/// A backup never unpacks to more than this, whatever its header claims.
+const MAX_PLAIN: u64 = 4 << 30;
 const BUNDLE: &str = "_code.bundle";
 /// Largest offsite copy accepted.
 const MAX_BYTES: usize = 95 * 1024 * 1024;
@@ -51,6 +55,7 @@ pub fn key() -> Result<[u8; 32]> {
     }
     let mut k = [0u8; 32];
     getrandom::getrandom(&mut k).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    store::private_dir(path.parent().context("no config folder")?)?;
     store::write_file(&path, hex(&k).as_bytes(), 0o600)?;
     Ok(k)
 }
@@ -90,7 +95,37 @@ pub fn key_import() -> Result<()> {
     Ok(())
 }
 
+fn aad(magic: &[u8], id: &str) -> Vec<u8> {
+    if magic == MAGIC_V1 {
+        id.as_bytes().to_vec()
+    } else {
+        [magic, id.as_bytes()].concat()
+    }
+}
+
+fn compress(plain: &[u8]) -> Result<Vec<u8>> {
+    let mut z = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(plain.len() / 2),
+        flate2::Compression::default(),
+    );
+    z.write_all(plain)?;
+    Ok(z.finish()?)
+}
+
+fn decompress(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = vec![];
+    flate2::read::DeflateDecoder::new(data)
+        .take(MAX_PLAIN + 1)
+        .read_to_end(&mut out)
+        .context("the backup is damaged")?;
+    if out.len() as u64 > MAX_PLAIN {
+        bail!("the backup is too large to unpack");
+    }
+    Ok(out)
+}
+
 fn encrypt(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    let packed = compress(plain)?;
     let mut nonce = [0u8; 24];
     getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let cipher = XChaCha20Poly1305::new(key.into());
@@ -98,8 +133,8 @@ fn encrypt(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>> {
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
-                msg: plain,
-                aad: id.as_bytes(),
+                msg: &packed,
+                aad: &aad(MAGIC, id),
             },
         )
         .map_err(|_| anyhow::anyhow!("encryption failed"))?;
@@ -107,23 +142,32 @@ fn encrypt(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn decrypt(key: &[u8; 32], id: &str, data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() < MAGIC.len() + 24 || &data[..MAGIC.len()] != MAGIC {
+    let magic = match data.get(..MAGIC.len()) {
+        Some(m) if m == MAGIC || m == MAGIC_V1 => m,
+        _ => bail!("{id}: not an Undoable backup"),
+    };
+    if data.len() < magic.len() + 24 {
         bail!("{id}: not an Undoable backup");
     }
-    let (nonce, sealed) = data[MAGIC.len()..].split_at(24);
-    XChaCha20Poly1305::new(key.into())
+    let (nonce, sealed) = data[magic.len()..].split_at(24);
+    let opened = XChaCha20Poly1305::new(key.into())
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
                 msg: sealed,
-                aad: id.as_bytes(),
+                aad: &aad(magic, id),
             },
         )
         .map_err(|_| {
             anyhow::anyhow!(
                 "{id}: could not decrypt. Was it made with another key? See undo key import."
             )
-        })
+        })?;
+    if magic == MAGIC_V1 {
+        Ok(opened)
+    } else {
+        decompress(&opened)
+    }
 }
 
 /// A flat list of (path, bytes).
@@ -151,10 +195,16 @@ pub fn unpack(mut data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     while !data.is_empty() {
         let n = u32::from_le_bytes(take(4, &mut data)?.try_into().unwrap()) as usize;
         let path = String::from_utf8(take(n, &mut data)?)?;
-        if path.starts_with('/') || path.split('/').any(|p| p == ".." || p.is_empty()) {
+        if path.starts_with('/')
+            || path.contains(['\\', ':', '\0'])
+            || path
+                .split('/')
+                .any(|p| p == ".." || p == "." || p.is_empty())
+        {
             bail!("the backup has an unsafe path: {path}");
         }
-        let n = u64::from_le_bytes(take(8, &mut data)?.try_into().unwrap()) as usize;
+        let n = u64::from_le_bytes(take(8, &mut data)?.try_into().unwrap());
+        let n = usize::try_from(n).context("the backup is damaged")?;
         out.push((path, take(n, &mut data)?));
     }
     Ok(out)
@@ -304,7 +354,7 @@ pub fn backup(project: &Project, quiet: bool) -> Result<usize> {
                     "{} {} offsite {}",
                     ui::ok("↑"),
                     ui::bold(&sp.id),
-                    ui::dim(&format!("{} KB, encrypted", bytes / 1024))
+                    ui::dim(&format!("{} KB, compressed and encrypted", bytes / 1024))
                 );
             }
         }
@@ -479,5 +529,33 @@ mod tests {
         let entries = unpack(&plain).unwrap();
         assert_eq!(entries[1].0, "db/app.sqlite");
         assert!(unpack(&pack(&[("../x".into(), vec![])])).is_err());
+        assert!(unpack(&pack(&[("a\\..\\x".into(), vec![])])).is_err());
+        assert!(unpack(&pack(&[("C:/x".into(), vec![])])).is_err());
+    }
+
+    #[test]
+    fn compresses_and_reads_old_copies() {
+        let key = [7u8; 32];
+        let plain = pack(&[("db/app.sqlite".into(), vec![0u8; 200_000])]);
+        let sealed = encrypt(&key, "sp_1", &plain).unwrap();
+        assert!(sealed.len() < 5_000, "compressed before encrypting");
+        assert_eq!(decrypt(&key, "sp_1", &sealed).unwrap(), plain);
+        // A copy made by 0.0.2 and earlier: no compression, the id alone as associated data.
+        let nonce = [1u8; 24];
+        let old = XChaCha20Poly1305::new(&key.into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: b"sp_1",
+                },
+            )
+            .unwrap();
+        let old = [MAGIC_V1, &nonce, &old].concat();
+        assert_eq!(decrypt(&key, "sp_1", &old).unwrap(), plain);
+        // The version is bound: relabelling a v2 copy as v1 does not open it.
+        let mut relabelled = sealed.clone();
+        relabelled[..8].copy_from_slice(MAGIC_V1);
+        assert!(decrypt(&key, "sp_1", &relabelled).is_err());
     }
 }

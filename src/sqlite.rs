@@ -5,7 +5,8 @@
 use crate::store::{Layer, Project, TableMark};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, DatabaseName, OpenFlags};
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 fn q(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -61,18 +62,94 @@ pub fn open_ro(path: &Path) -> Result<Connection> {
     .with_context(|| format!("could not open {}", path.display()))
 }
 
+/// A savepoint copy ready for SQLite to open. Compressed copies (`.sqlite.gz`) are unpacked to a
+/// private temporary file that is removed when this is dropped. Older copies are used in place.
+pub struct Snapshot {
+    path: PathBuf,
+    temp: bool,
+}
+
+impl Snapshot {
+    pub fn open(stored: &Path) -> Result<Self> {
+        if stored.extension().is_none_or(|e| e != "gz") {
+            return Ok(Self {
+                path: stored.to_path_buf(),
+                temp: false,
+            });
+        }
+        let path = temp_path("restore")?;
+        let mut out = private_file(&path)?;
+        let file = std::fs::File::open(stored)
+            .with_context(|| format!("could not open {}", stored.display()))?;
+        let copied = std::io::copy(&mut flate2::read::GzDecoder::new(file), &mut out);
+        let snap = Self { path, temp: true };
+        copied.with_context(|| format!("{} is damaged", stored.display()))?;
+        Ok(snap)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if self.temp {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn temp_path(what: &str) -> Result<PathBuf> {
+    let mut r = [0u8; 8];
+    getrandom::getrandom(&mut r).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    Ok(std::env::temp_dir().join(format!(
+        "undoable-{what}-{}.sqlite",
+        crate::offsite::hex(&r)
+    )))
+}
+
+/// A new file only this user can read. Fails rather than follow something already there.
+fn private_file(path: &Path) -> Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+        .with_context(|| format!("could not create {}", path.display()))
+}
+
 pub fn save(project: &Project, name: &str, rel: &str, dir: &Path) -> Result<Layer> {
     let src = project.path(rel);
     if !src.is_file() {
         bail!("database \"{name}\" not found at {rel}");
     }
     let conn = open_ro(&src)?;
-    let file = format!("db/{name}.sqlite");
+    let file = format!("db/{name}.sqlite.gz");
     let dest = dir.join(&file);
     std::fs::create_dir_all(dest.parent().unwrap())?;
-    conn.backup(DatabaseName::Main, &dest, None)
+    // Back up to a private temporary file, then store it compressed.
+    let tmp = Snapshot {
+        path: temp_path("save")?,
+        temp: true,
+    };
+    conn.backup(DatabaseName::Main, tmp.path(), None)
         .with_context(|| format!("could not back up {rel}"))?;
     let tables = marks(&conn)?;
+    let mut z = flate2::write::GzEncoder::new(private_file(&dest)?, flate2::Compression::default());
+    let mut raw = std::fs::File::open(tmp.path())?;
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = raw.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        z.write_all(&buf[..n])?;
+    }
+    z.finish()?.sync_all()?;
     Ok(Layer::Sqlite {
         name: name.into(),
         path: rel.into(),
@@ -121,17 +198,24 @@ pub fn restore(
     if let Some(parent) = live.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let snapshot = Snapshot::open(snapshot)?;
+    let current = if current.is_file() {
+        Some(Snapshot::open(current)?)
+    } else {
+        None
+    };
     let mut conn = Connection::open(&live).with_context(|| format!("could not open {rel}"))?;
     conn.restore(
         DatabaseName::Main,
-        snapshot,
+        snapshot.path(),
         None::<fn(rusqlite::backup::Progress)>,
     )
     .with_context(|| format!("could not restore {rel}"))?;
     let mut result = SqliteRestore::default();
-    if !keep_new || !current.is_file() {
+    let Some(current) = current.as_ref().filter(|_| keep_new) else {
         return Ok(result);
-    }
+    };
+    let current = current.path();
 
     conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     let uri = format!("file:{}?mode=ro", current.display());

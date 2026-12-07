@@ -62,7 +62,7 @@ Every `undo to` first saves the present as an automatic savepoint, so going back
 `undo init` sets up everything, so nobody has to remember anything:
 
 1. **A savepoint before every risky agent command.** It installs a hook into Claude Code (`.claude/settings.json`, PreToolUse on shell and MCP tools, plus a savepoint when a session starts) and Cursor (`.cursor/hooks.json`, before shell and MCP calls), and a short block in `AGENTS.md` for Codex and other agents. `undo guard` reads each command: SQL that drops, truncates, deletes or alters, migrations, `rm -rf`, `git reset --hard`, writes to `.env` get a savepoint first and then run. Things a savepoint cannot take back (force push, `terraform destroy`, `DROP DATABASE`, `kubectl delete`, deleting cloud resources) also get a savepoint, then the agent has to ask you. Everything else runs untouched, and outside an Undoable project the hook does nothing.
-2. **Offsite copies.** After `undo login`, each savepoint is encrypted on your machine and copied offsite in the background. `undo pull` brings them back on any machine, and `undo to <id>` fetches a missing savepoint by itself. Back up your key with `undo key` and restore it with `undo key import`.
+2. **Offsite copies.** After `undo login`, each savepoint is compressed, encrypted on your machine and copied offsite in the background. `undo pull` brings them back on any machine, and `undo to <id>` fetches a missing savepoint by itself. Back up your key with `undo key` and restore it with `undo key import`.
 3. **Daily savepoint with a tested restore.** A crontab line runs `undo daily` every night: a fresh savepoint, its offsite copy, and `undo verify`, which checks that every layer can really be restored. Results show in the dashboard.
 4. **New rows survive going back**, for SQLite and Postgres.
 
@@ -99,7 +99,7 @@ After `undo login`, every savepoint also appears at https://undoable.pages.dev/d
 
 ## Storage
 
-Savepoints live in `.undoable/savepoints/<id>/` with a `savepoint.json` manifest. The folder ignores itself in git. Files are written once and made read only. There is no delete command. Code snapshots are git objects kept alive by `refs/undoable/<id>`.
+Savepoints live in `.undoable/savepoints/<id>/` with a `savepoint.json` manifest. The folder ignores itself in git. Files are written once, made read only and kept in a folder only you can open. Database copies are compressed. There is no delete command. Code snapshots are git objects kept alive by `refs/undoable/<id>`.
 
 Without `undo login`, savepoints sit on the same machine as the app, so they protect against mistakes, not against losing the machine. With it, the encrypted offsite copies cover that too. Plans and limits: https://undoable.pages.dev/#pricing.
 
