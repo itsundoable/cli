@@ -179,6 +179,7 @@ fn run(command: Command) -> Result<i32> {
             );
             let r = ops::go_to(&project, &target, !exact)?;
             cloud::sync_quietly(&project, &r.safety);
+            cloud::report_undo(&project, &target.id, &r.safety.id, exact);
             for (layer, msg) in &r.lines {
                 println!("{} {:<9} {msg}", ui::ok("✓"), layer);
             }

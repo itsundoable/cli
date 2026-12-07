@@ -91,7 +91,7 @@ Set `UNDOABLE_NO_SCHEDULE=1` before `undo init` to skip the crontab, or `undo sc
 
 ## Dashboard
 
-After `undo login`, every savepoint also appears at https://undoable.pages.dev/dashboard. Only details are sent: id, message, who made it, time, layer names, file and row counts, table names and env file names. Never file contents, database rows or env values. Turn it off per project with `[cloud] sync = false` in undoable.toml, and set the dashboard project name with `[cloud] project = "name"`. `UNDOABLE_API` points the CLI at another server, for example a local one.
+After `undo login`, every savepoint also appears at https://undoable.pages.dev/dashboard. On the Team plan, projects shared with your team appear for everyone in it, and `undo to` is recorded in the team audit log. Full docs: https://undoable.pages.dev/docs. Only details are sent: id, message, who made it, time, layer names, file and row counts, table names and env file names. Never file contents, database rows or env values. Turn it off per project with `[cloud] sync = false` in undoable.toml, and set the dashboard project name with `[cloud] project = "name"`. `UNDOABLE_API` points the CLI at another server, for example a local one.
 
 ## For agents
 

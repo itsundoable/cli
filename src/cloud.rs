@@ -233,6 +233,25 @@ pub fn report_verify(project: &Project, id: &str, ok: bool, detail: &str) {
         .send_json(serde_json::json!({ "project": project_name(project), "id": id, "ok": ok, "detail": detail }));
 }
 
+/// Tells the dashboard that `undo to` went back, for the team audit log. Never fails the caller.
+pub fn report_undo(project: &Project, target: &str, safety: &str, exact: bool) {
+    if !project.config.cloud.sync {
+        return;
+    }
+    let Some(creds) = load() else { return };
+    let _ = agent()
+        .post(&format!("{}/api/cli/events", creds.api))
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .send_json(serde_json::json!({
+            "project": project_name(project),
+            "action": "undo",
+            "savepoint": target,
+            "safety": safety,
+            "exact": exact,
+            "by": crate::store::actor(),
+        }));
+}
+
 /// `undo push`: sends every savepoint (or one) to the dashboard. Already synced ones are skipped by the server.
 pub fn push(project: &Project, only: Option<&Savepoint>) -> Result<()> {
     let creds = load().context("not logged in. Run undo login.")?;
