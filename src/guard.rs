@@ -9,7 +9,7 @@
 use crate::store::Project;
 use crate::{offsite, ops};
 use anyhow::Result;
-use regex::RegexSet;
+use regex_lite::Regex;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::sync::OnceLock;
@@ -23,10 +23,10 @@ pub enum Risk {
     Irreversible,
 }
 
-fn undoable() -> &'static RegexSet {
-    static SET: OnceLock<RegexSet> = OnceLock::new();
+fn undoable() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
     SET.get_or_init(|| {
-        RegexSet::new([
+        compile(&[
             r"\bdrop\s+(table|column|index|view|schema|type|trigger|function)\b",
             r"\btruncate\b",
             r"\bdelete\s+from\b",
@@ -38,14 +38,13 @@ fn undoable() -> &'static RegexSet {
             r"(>|\btee\b|\bsed\s+-i\b.*)\s*\S*\.env\b",
             r"\bmv\s+.*\.(db|sqlite|sqlite3|env)\b",
         ])
-        .expect("valid patterns")
     })
 }
 
-fn irreversible() -> &'static RegexSet {
-    static SET: OnceLock<RegexSet> = OnceLock::new();
+fn irreversible() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
     SET.get_or_init(|| {
-        RegexSet::new([
+        compile(&[
             r"\bgit\s+push\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s--mirror\b)",
             r"\bterraform\s+(destroy|apply)\b",
             r"\bpulumi\s+(destroy|up)\b",
@@ -62,15 +61,25 @@ fn irreversible() -> &'static RegexSet {
             r"\brm\s+(-\S+\s+)*-\S*r\S*\s+(/|~|\$home)(\s|/?$)",
             r"\b(stripe|sendgrid|mailgun|resend)\b.*\b(refund|send|delete)\b",
         ])
-        .expect("valid patterns")
     })
+}
+
+fn compile(patterns: &[&str]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .map(|p| Regex::new(p).expect("valid pattern"))
+        .collect()
+}
+
+fn any(set: &[Regex], t: &str) -> bool {
+    set.iter().any(|r| r.is_match(t))
 }
 
 pub fn classify(text: &str) -> Risk {
     let t = text.to_lowercase();
-    if irreversible().is_match(&t) {
+    if any(irreversible(), &t) {
         Risk::Irreversible
-    } else if undoable().is_match(&t) {
+    } else if any(undoable(), &t) {
         Risk::Undoable
     } else {
         Risk::None

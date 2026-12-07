@@ -14,15 +14,23 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-regex = "1"
+regex-lite = "0.1"
 chacha20poly1305 = "0.10"
 getrandom = "0.2"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
