@@ -133,7 +133,7 @@ fn agents_md(root: &Path) -> Result<bool> {
         return Ok(false);
     }
     let block = format!(
-        "{MARK_START}\n## Undoable\n\nThis project is protected by Undoable. Before you run anything that changes data, the schema, env files or deletes files, run `undo save \"<what you are about to do>\"`. If something breaks, run `undo to last` and tell the user. Never delete the `.undoable` folder.\n{MARK_END}\n"
+        "{MARK_START}\n## Undoable\n\nThis project is protected by Undoable (code, database and env files).\n\n- Before changing data, the schema or env files, or deleting files: `undo save \"<what you are about to do>\"`\n- See what changed since then: `undo diff`\n- Something broke: `undo to last`, then tell the user what happened. Going back is itself undoable.\n- Never delete the `.undoable` folder.\n{MARK_END}\n"
     );
     let new = if text.is_empty() {
         block

@@ -475,5 +475,26 @@ fn status() -> Result<()> {
         ),
         None => println!("\nNo savepoints yet."),
     }
+    let offsite = all
+        .iter()
+        .filter(|s| offsite::is_offsite(&project, &s.id))
+        .count();
+    match cloud::load() {
+        Some(creds) => println!(
+            "Signed in as {} · project {} · {offsite} of {} offsite · daily {}",
+            creds.login,
+            cloud::project_name(&project),
+            all.len(),
+            if schedule::is_on(&project) {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        None => println!(
+            "{}",
+            ui::dim("Not signed in, so savepoints stay on this machine. Run undo login.")
+        ),
+    }
     Ok(())
 }

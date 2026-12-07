@@ -481,14 +481,23 @@ pub fn pull(project: &Project, only: Option<&str>, quiet: bool) -> Result<usize>
         }
     });
     let mut got = 0;
+    let mut skipped = 0;
     for r in remote_list(&creds, project)? {
         if project.savepoint_dir(&r.id).exists()
             || key.as_deref().is_some_and(|k| !r.id.starts_with(k))
         {
             continue;
         }
-        let plain = download(&creds, project, &r.id)?;
-        install(project, &r.id, &plain)?;
+        let fetched = download(&creds, project, &r.id).and_then(|p| install(project, &r.id, &p));
+        if let Err(e) = fetched {
+            // One copy made with another key, or damaged, must not block the rest.
+            if key.is_some() {
+                return Err(e);
+            }
+            eprintln!("{} skipped: {e:#}", ui::warn("!"));
+            skipped += 1;
+            continue;
+        }
         got += 1;
         if !quiet {
             println!(
@@ -499,8 +508,16 @@ pub fn pull(project: &Project, only: Option<&str>, quiet: bool) -> Result<usize>
             );
         }
     }
-    if !quiet && got == 0 {
+    if !quiet && got == 0 && skipped == 0 {
         println!("{} nothing to bring back", ui::ok("✓"));
+    }
+    if skipped > 0 {
+        eprintln!(
+            "{}",
+            ui::dim(
+                "Copies made on another machine need its key: run undo key there, then undo key import here."
+            )
+        );
     }
     Ok(got)
 }
