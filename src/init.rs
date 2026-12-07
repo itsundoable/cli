@@ -134,7 +134,10 @@ pub fn run(force: bool) -> Result<()> {
     let config = Config {
         code: CodeConfig { enabled: git },
         env: EnvConfig { files: env },
-        cloud: Default::default(),
+        cloud: crate::config::CloudConfig {
+            project: Some(project_name(&root)),
+            ..Default::default()
+        },
         database,
     };
     std::fs::write(root.join(CONFIG_FILE), config.render())?;
@@ -176,11 +179,6 @@ pub fn run(force: bool) -> Result<()> {
         };
         println!("  {} db {:<6} {what}", mark(true), db.name);
     }
-    println!(
-        "  {} dns, infra {}",
-        mark(false),
-        ui::dim("coming with the hosted version")
-    );
     println!();
     crate::hooks::install(&root)?;
     let project = crate::store::Project {
@@ -223,5 +221,53 @@ pub fn run(force: bool) -> Result<()> {
             "From now on your agent saves before every risky command by itself. Undo with: undo to last"
         )
     );
+    if git {
+        println!(
+            "{}",
+            ui::dim(
+                "Commit undoable.toml, AGENTS.md, .claude and .cursor so teammates and cloud agents are covered too."
+            )
+        );
+    }
     Ok(())
+}
+
+/// The name this project has in the dashboard: the git repo's name when it has a remote, so
+/// every clone and every teammate lands in the same project, otherwise the folder name.
+fn project_name(root: &std::path::Path) -> String {
+    let from_remote = std::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let url = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let last = url
+                .rsplit(['/', ':'])
+                .next()?
+                .trim_end_matches(".git")
+                .to_string();
+            (!last.is_empty()).then_some(last)
+        });
+    let name = from_remote.unwrap_or_else(|| {
+        root.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "app".into())
+    });
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean.trim_matches('-').is_empty() {
+        "app".into()
+    } else {
+        clean
+    }
 }

@@ -22,7 +22,7 @@ pub struct Config {
 /// Syncing savepoint details to the Undoable dashboard after `undo login`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudConfig {
-    /// Project name in the dashboard. Defaults to the folder name.
+    /// Project name in the dashboard. `undo init` sets it to the git repo's name.
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default = "yes")]
