@@ -1,0 +1,485 @@
+//! Offsite copies of savepoints, so a savepoint survives the machine (or the agent) that made it.
+//!
+//! Each savepoint is packed (its folder plus a git bundle of its code), encrypted on this machine
+//! with XChaCha20-Poly1305 and a key that never leaves it, and uploaded to the Undoable dashboard,
+//! which keeps it in object storage that cannot be overwritten or deleted through the API.
+//! Undoable's servers only ever see ciphertext.
+
+use crate::cloud::{self, Credentials};
+use crate::store::{self, Layer, Project};
+use crate::ui;
+use anyhow::{Context, Result, bail};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use serde::Deserialize;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const MAGIC: &[u8] = b"UNDOENC1";
+const BUNDLE: &str = "_code.bundle";
+/// Cloudflare refuses request bodies over 100 MB.
+const MAX_BYTES: usize = 95 * 1024 * 1024;
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn key_path() -> Result<PathBuf> {
+    Ok(cloud::config_dir()?.join("key"))
+}
+
+/// The encryption key, made on first use. Lose it and the offsite copies cannot be read.
+pub fn key() -> Result<[u8; 32]> {
+    let path = key_path()?;
+    if let Ok(text) = fs::read_to_string(&path) {
+        let bytes = unhex(&text)
+            .filter(|b| b.len() == 32)
+            .context("the key file is damaged")?;
+        return Ok(bytes.try_into().unwrap());
+    }
+    let mut k = [0u8; 32];
+    getrandom::getrandom(&mut k).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    store::write_file(&path, hex(&k).as_bytes(), 0o600)?;
+    Ok(k)
+}
+
+pub fn key_show() -> Result<()> {
+    let k = key()?;
+    println!("{}", hex(&k));
+    eprintln!(
+        "{}",
+        ui::dim(
+            "Keep this somewhere safe, like a password manager. On a new machine run: undo key import"
+        )
+    );
+    Ok(())
+}
+
+pub fn key_import() -> Result<()> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    let bytes = unhex(&text)
+        .filter(|b| b.len() == 32)
+        .context("that is not an Undoable key (64 hex characters)")?;
+    let path = key_path()?;
+    if path.exists()
+        && fs::read_to_string(&path).ok().and_then(|t| unhex(&t)) != Some(bytes.clone())
+    {
+        let old = path.with_file_name(format!("key.old.{}", chrono::Utc::now().timestamp()));
+        fs::rename(&path, &old)?;
+        eprintln!(
+            "{} the previous key was kept at {}",
+            ui::warn("!"),
+            old.display()
+        );
+    }
+    store::write_file(&path, hex(&bytes).as_bytes(), 0o600)?;
+    println!("{} key imported", ui::ok("✓"));
+    Ok(())
+}
+
+fn encrypt(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let sealed = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plain,
+                aad: id.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    Ok([MAGIC, &nonce, &sealed].concat())
+}
+
+pub fn decrypt(key: &[u8; 32], id: &str, data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < MAGIC.len() + 24 || &data[..MAGIC.len()] != MAGIC {
+        bail!("{id}: not an Undoable backup");
+    }
+    let (nonce, sealed) = data[MAGIC.len()..].split_at(24);
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: id.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{id}: could not decrypt. Was it made with another key? See undo key import."
+            )
+        })
+}
+
+/// A flat list of (path, bytes).
+fn pack(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![];
+    for (path, bytes) in entries {
+        out.extend((path.len() as u32).to_le_bytes());
+        out.extend(path.as_bytes());
+        out.extend((bytes.len() as u64).to_le_bytes());
+        out.extend(bytes);
+    }
+    out
+}
+
+pub fn unpack(mut data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = vec![];
+    let take = |n: usize, data: &mut &[u8]| -> Result<Vec<u8>> {
+        if data.len() < n {
+            bail!("the backup is cut short");
+        }
+        let (a, b) = data.split_at(n);
+        *data = b;
+        Ok(a.to_vec())
+    };
+    while !data.is_empty() {
+        let n = u32::from_le_bytes(take(4, &mut data)?.try_into().unwrap()) as usize;
+        let path = String::from_utf8(take(n, &mut data)?)?;
+        if path.starts_with('/') || path.split('/').any(|p| p == ".." || p.is_empty()) {
+            bail!("the backup has an unsafe path: {path}");
+        }
+        let n = u64::from_le_bytes(take(8, &mut data)?.try_into().unwrap()) as usize;
+        out.push((path, take(n, &mut data)?));
+    }
+    Ok(out)
+}
+
+fn files(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files(base, &path, out)?;
+        } else {
+            let rel = path
+                .strip_prefix(base)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+fn git(project: &Project) -> Command {
+    let mut c = Command::new("git");
+    c.current_dir(&project.root);
+    c
+}
+
+/// The savepoint, packed and encrypted, ready to upload.
+pub fn seal_savepoint(project: &Project, id: &str) -> Result<Vec<u8>> {
+    let sp = store::load(project, id)?;
+    let mut entries = vec![];
+    files(
+        &project.savepoint_dir(id),
+        &project.savepoint_dir(id),
+        &mut entries,
+    )?;
+    if sp.layers.iter().any(|l| matches!(l, Layer::Code { .. })) {
+        let tmp = project.data_dir().join(format!(".{id}.bundle"));
+        // Only what the remotes do not have already. Without remotes, the whole history.
+        let out = git(project)
+            .args(["bundle", "create", "-q"])
+            .arg(&tmp)
+            .args([&format!("refs/undoable/{id}"), "--not", "--remotes"])
+            .output()?;
+        if out.status.success() {
+            entries.push((BUNDLE.into(), fs::read(&tmp)?));
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    encrypt(&key()?, id, &pack(&entries))
+}
+
+fn marker(project: &Project, id: &str) -> PathBuf {
+    project.data_dir().join("offsite").join(id)
+}
+
+pub fn is_offsite(project: &Project, id: &str) -> bool {
+    marker(project, id).exists()
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(600))
+        .user_agent(concat!("undo/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn upload(creds: &Credentials, project: &Project, id: &str) -> Result<usize> {
+    // The details first, so the dashboard has a row to mark as offsite.
+    if project.config.cloud.sync {
+        cloud::send(
+            creds,
+            &cloud::project_name(project),
+            &store::load(project, id)?,
+        )?;
+    }
+    let body = seal_savepoint(project, id)?;
+    if body.len() > MAX_BYTES {
+        bail!(
+            "{id} is {} MB, over the 95 MB offsite limit for now",
+            body.len() / 1_048_576
+        );
+    }
+    let res = agent()
+        .put(&format!("{}/api/cli/backups", creds.api))
+        .query("project", &cloud::project_name(project))
+        .query("id", id)
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .set("content-type", "application/octet-stream")
+        .send_bytes(&body);
+    match res {
+        Ok(_) | Err(ureq::Error::Status(409, _)) => {}
+        Err(ureq::Error::Status(401, _)) => bail!("this login was revoked. Run undo login again."),
+        Err(ureq::Error::Status(code, r)) => bail!(
+            "the dashboard answered {code}: {}",
+            r.into_string().unwrap_or_default()
+        ),
+        Err(e) => return Err(e.into()),
+    }
+    store::write_file(
+        &marker(project, id),
+        chrono::Utc::now().to_rfc3339().as_bytes(),
+        0o600,
+    )?;
+    Ok(body.len())
+}
+
+/// Uploads every savepoint that is not offsite yet. One run at a time per project.
+pub fn backup(project: &Project, quiet: bool) -> Result<usize> {
+    if !project.config.cloud.offsite {
+        if !quiet {
+            println!("Offsite copies are off in undoable.toml ([cloud] offsite = false).");
+        }
+        return Ok(0);
+    }
+    let Some(creds) = cloud::load() else {
+        if !quiet {
+            println!(
+                "Not logged in, so savepoints stay on this machine only. Run {}",
+                ui::bold("undo login")
+            );
+        }
+        return Ok(0);
+    };
+    let lock = project.data_dir().join("offsite").join(".lock");
+    fs::create_dir_all(lock.parent().unwrap())?;
+    if let Ok(meta) = fs::metadata(&lock)
+        && meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(1800))
+    {
+        return Ok(0);
+    }
+    fs::write(&lock, std::process::id().to_string())?;
+    let result = (|| -> Result<usize> {
+        let mut sent = 0;
+        for sp in store::list(project)? {
+            if is_offsite(project, &sp.id) {
+                continue;
+            }
+            let bytes = upload(&creds, project, &sp.id)?;
+            sent += 1;
+            if !quiet {
+                println!(
+                    "{} {} offsite {}",
+                    ui::ok("↑"),
+                    ui::bold(&sp.id),
+                    ui::dim(&format!("{} KB, encrypted", bytes / 1024))
+                );
+            }
+        }
+        Ok(sent)
+    })();
+    let _ = fs::remove_file(&lock);
+    let sent = result?;
+    if !quiet && sent == 0 {
+        println!("{} every savepoint is already offsite", ui::ok("✓"));
+    }
+    Ok(sent)
+}
+
+/// After a save: upload without making anyone wait.
+pub fn in_background() {
+    if cloud::load().is_none() || std::env::var_os("UNDOABLE_NO_BACKGROUND").is_some() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut c = Command::new(exe);
+        c.args(["backup", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // DETACHED_PROCESS | CREATE_NO_WINDOW: no console window flashes up.
+            c.creation_flags(0x0000_0008 | 0x0800_0000);
+        }
+        let _ = c.spawn();
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Remote {
+    pub id: String,
+    pub bytes: u64,
+}
+
+pub fn remote_list(creds: &Credentials, project: &Project) -> Result<Vec<Remote>> {
+    #[derive(Deserialize)]
+    struct List {
+        backups: Vec<Remote>,
+    }
+    let list: List = agent()
+        .get(&format!("{}/api/cli/backups", creds.api))
+        .query("project", &cloud::project_name(project))
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .call()?
+        .into_json()?;
+    Ok(list.backups)
+}
+
+pub fn download(creds: &Credentials, project: &Project, id: &str) -> Result<Vec<u8>> {
+    let res = agent()
+        .get(&format!("{}/api/cli/backups/download", creds.api))
+        .query("project", &cloud::project_name(project))
+        .query("id", id)
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .call()?;
+    let mut data = vec![];
+    res.into_reader()
+        .take(MAX_BYTES as u64 + 1024)
+        .read_to_end(&mut data)?;
+    decrypt(&key()?, id, &data)
+}
+
+fn install(project: &Project, id: &str, plain: &[u8]) -> Result<()> {
+    let entries = unpack(plain)?;
+    let partial = project.savepoints_dir().join(format!(".{id}.pull"));
+    let _ = fs::remove_dir_all(&partial);
+    fs::create_dir_all(&partial)?;
+    for (path, bytes) in &entries {
+        if path == BUNDLE {
+            let tmp = project.data_dir().join(format!(".{id}.bundle"));
+            fs::write(&tmp, bytes)?;
+            let out = git(project)
+                .arg("fetch")
+                .arg("-q")
+                .arg(&tmp)
+                .arg(format!("refs/undoable/{id}:refs/undoable/{id}"))
+                .output()?;
+            let _ = fs::remove_file(&tmp);
+            if !out.status.success() {
+                bail!(
+                    "{id}: could not bring back its code: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            continue;
+        }
+        let dest = partial.join(path);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(&dest, bytes)?;
+    }
+    let sp = store::load_from(&partial.join("savepoint.json"))?;
+    if sp.id != id {
+        bail!("{id}: the backup holds {} instead", sp.id);
+    }
+    store::seal(&partial)?;
+    fs::rename(&partial, project.savepoint_dir(id))?;
+    store::write_file(
+        &marker(project, id),
+        chrono::Utc::now().to_rfc3339().as_bytes(),
+        0o600,
+    )?;
+    Ok(())
+}
+
+/// Brings offsite savepoints back to this machine: all that are missing, or the ones matching `only`.
+pub fn pull(project: &Project, only: Option<&str>, quiet: bool) -> Result<usize> {
+    let creds = cloud::load().context("not logged in. Run undo login.")?;
+    let key = only.map(|w| {
+        if w.starts_with("sp_") {
+            w.to_string()
+        } else {
+            format!("sp_{w}")
+        }
+    });
+    let mut got = 0;
+    for r in remote_list(&creds, project)? {
+        if project.savepoint_dir(&r.id).exists()
+            || key.as_deref().is_some_and(|k| !r.id.starts_with(k))
+        {
+            continue;
+        }
+        let plain = download(&creds, project, &r.id)?;
+        install(project, &r.id, &plain)?;
+        got += 1;
+        if !quiet {
+            println!(
+                "{} {} back from offsite {}",
+                ui::ok("↓"),
+                ui::bold(&r.id),
+                ui::dim(&format!("{} KB", r.bytes / 1024))
+            );
+        }
+    }
+    if !quiet && got == 0 {
+        println!("{} nothing to bring back", ui::ok("✓"));
+    }
+    Ok(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seals_and_opens() {
+        let key = [7u8; 32];
+        let plain = pack(&[
+            ("savepoint.json".into(), b"{}".to_vec()),
+            ("db/app.sqlite".into(), vec![1, 2, 3]),
+        ]);
+        let sealed = encrypt(&key, "sp_1234", &plain).unwrap();
+        assert_eq!(decrypt(&key, "sp_1234", &sealed).unwrap(), plain);
+        assert!(
+            decrypt(&key, "sp_9999", &sealed).is_err(),
+            "bound to its id"
+        );
+        assert!(
+            decrypt(&[8u8; 32], "sp_1234", &sealed).is_err(),
+            "needs the key"
+        );
+        let entries = unpack(&plain).unwrap();
+        assert_eq!(entries[1].0, "db/app.sqlite");
+        assert!(unpack(&pack(&[("../x".into(), vec![])])).is_err());
+    }
+}

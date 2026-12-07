@@ -1,0 +1,184 @@
+# Builds `undo` for every platform and publishes it. To release, bump `version` in Cargo.toml
+# and push to main: this workflow sees a version without a tag, builds it, and creates the tag
+# and the GitHub Release itself. Pushing a v* tag by hand works too.
+# Each build is a release asset with a .sha256 next to it. The install scripts on
+# undoable.pages.dev, the npm package and the Homebrew formula all download these.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, .github/workflows/release.yml]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version to (re)build, like v0.0.1. Empty means the version in Cargo.toml
+        required: false
+
+permissions:
+  contents: write
+  id-token: write # npm Trusted Publishing
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.v.outputs.sha }}
+      go: ${{ steps.v.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          INPUT: ${{ inputs.tag }}
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT}" ]; then
+            tag="${INPUT}"
+          else
+            tag="v$version"
+          fi
+          go=true
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            sha=$(git rev-list -n1 "$tag")
+            # A plain push to main for a version that is already released: nothing to do.
+            if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF_TYPE}" = branch ]; then go=false; fi
+          else
+            sha="${GITHUB_SHA}"
+          fi
+          if [ "$go" = true ]; then
+            git checkout -q "$sha"
+            v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+            [ "v$v" = "$tag" ] || { echo "::error::Cargo.toml says $v but the release is $tag"; exit 1; }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          echo "release $tag at $sha: $go"
+
+  build:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: |
+          name=undo-${{ matrix.target }}.tar.gz
+          tar -czf "$name" -C target/${{ matrix.target }}/release undo
+          shasum -a 256 "$name" | cut -d' ' -f1 > "$name.sha256"
+          ./target/${{ matrix.target }}/release/undo --version || true
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "undo-${{ matrix.target }}.zip"
+          Compress-Archive -Path target/${{ matrix.target }}/release/undo.exe -DestinationPath $name
+          (Get-FileHash $name -Algorithm SHA256).Hash.ToLower() | Out-File -NoNewline -Encoding ascii "$name.sha256"
+          ./target/${{ matrix.target }}/release/undo.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: undo-${{ matrix.target }}.*
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && ls -la
+          notes="Install:
+          - macOS and Linux: \`curl -fsSL https://undoable.pages.dev/install.sh | sh\`
+          - Windows: \`irm https://undoable.pages.dev/install.ps1 | iex\`
+          - Homebrew: \`brew install itsundoable/tap/undo\`
+          - npm: \`npx undo-cli init\`"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * --target "${{ needs.check.outputs.sha }}" --title "undo $TAG" --notes "$notes"
+          fi
+
+      - name: Homebrew formula
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        if: env.TAP_TOKEN != ''
+        run: |
+          version="${TAG#v}"
+          sha() { cat "dist/undo-$1.tar.gz.sha256"; }
+          sed -e "1,2d" -e "s/@VERSION@/$version/g" \
+              -e "s/@SHA_MAC_ARM@/$(sha aarch64-apple-darwin)/" \
+              -e "s/@SHA_MAC_INTEL@/$(sha x86_64-apple-darwin)/" \
+              -e "s/@SHA_LINUX_ARM@/$(sha aarch64-unknown-linux-musl)/" \
+              -e "s/@SHA_LINUX_INTEL@/$(sha x86_64-unknown-linux-musl)/" \
+              packaging/homebrew/undo.rb > undo.rb
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/itsundoable/homebrew-tap.git" tap
+          mkdir -p tap/Formula && cp undo.rb tap/Formula/undo.rb
+          cd tap
+          git config user.name "undoable release"
+          git config user.email "release@users.noreply.github.com"
+          git add Formula/undo.rb
+          git diff --cached --quiet || git commit -m "undo $version"
+          git push
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: npm package
+        # Trusted Publishing (set repository variable NPM_PUBLISH=true) needs no token.
+        # NPM_TOKEN is only for the very first publish, before the package exists on npm.
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_PUBLISH: ${{ vars.NPM_PUBLISH }}
+        if: env.NODE_AUTH_TOKEN != '' || env.NPM_PUBLISH == 'true'
+        run: |
+          npm install -g npm@latest
+          cd npm
+          version="${TAG#v}"
+          if npm view "undo-cli@$version" version >/dev/null 2>&1; then
+            echo "undo-cli@$version is already on npm"; exit 0
+          fi
+          npm version "$version" --no-git-tag-version --allow-same-version
+          npm publish --access public --provenance

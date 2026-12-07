@@ -1,0 +1,147 @@
+//! `undoable.toml`: which layers of the app a savepoint covers.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub const CONFIG_FILE: &str = "undoable.toml";
+pub const DATA_DIR: &str = ".undoable";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub code: CodeConfig,
+    #[serde(default)]
+    pub env: EnvConfig,
+    #[serde(default)]
+    pub database: Vec<DatabaseConfig>,
+    #[serde(default)]
+    pub cloud: CloudConfig,
+}
+
+/// Syncing savepoint details to the Undoable dashboard after `undo login`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudConfig {
+    /// Project name in the dashboard. Defaults to the folder name.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default = "yes")]
+    pub sync: bool,
+    /// Encrypted copies of every savepoint, kept off this machine.
+    #[serde(default = "yes")]
+    pub offsite: bool,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            project: None,
+            sync: true,
+            offsite: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Default for CodeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EnvConfig {
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseKind {
+    Sqlite,
+    Postgres,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseConfig {
+    pub name: String,
+    pub kind: DatabaseKind,
+    /// SQLite: path to the database file, relative to the project root.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Postgres: a connection URL, or `env:NAME` to read it from the environment or the env files.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl Config {
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join(CONFIG_FILE);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let config: Config =
+            toml::from_str(&text).with_context(|| format!("{} is not valid", CONFIG_FILE))?;
+        for db in &config.database {
+            match db.kind {
+                DatabaseKind::Sqlite if db.path.is_none() => {
+                    anyhow::bail!("database \"{}\" needs a path", db.name)
+                }
+                DatabaseKind::Postgres if db.url.is_none() => {
+                    anyhow::bail!("database \"{}\" needs a url", db.name)
+                }
+                _ => {}
+            }
+        }
+        Ok(config)
+    }
+
+    /// The file written by `undo init`, with comments so people can edit it by hand.
+    pub fn render(&self) -> String {
+        let mut s = String::from(
+            "# Undoable config. `undo save` saves every layer listed here and `undo to` puts them back.\n\n",
+        );
+        s += "[code]\n# Every file git sees (tracked or not, minus .gitignore), saved without touching your branch or index.\n";
+        s += &format!("enabled = {}\n\n", self.code.enabled);
+        s += "[env]\n# Env files are copied as they are. Undoable never prints their values.\n";
+        let files: Vec<String> = self.env.files.iter().map(|f| format!("{f:?}")).collect();
+        s += &format!("files = [{}]\n", files.join(", "));
+        for db in &self.database {
+            s += "\n[[database]]\n";
+            s += &format!(
+                "name = {:?}\nkind = {:?}\n",
+                db.name,
+                match db.kind {
+                    DatabaseKind::Sqlite => "sqlite",
+                    DatabaseKind::Postgres => "postgres",
+                }
+            );
+            if let Some(p) = &db.path {
+                s += &format!("path = {p:?}\n");
+            }
+            if let Some(u) = &db.url {
+                s += &format!("url = {u:?}\n");
+            }
+        }
+        s += "\n[cloud]\n# After `undo login`: savepoint details show in the dashboard, and each savepoint is\n# encrypted on this machine and copied offsite. Undoable only ever sees ciphertext.\n";
+        if let Some(p) = &self.cloud.project {
+            s += &format!("project = {p:?}\n");
+        }
+        s += &format!(
+            "sync = {}\noffsite = {}\n",
+            self.cloud.sync, self.cloud.offsite
+        );
+        if self.database.is_empty() {
+            s += "\n# Add a database:\n# [[database]]\n# name = \"app\"\n# kind = \"sqlite\"      # or \"postgres\" with url = \"env:DATABASE_URL\"\n# path = \"data/app.db\"\n";
+        }
+        s
+    }
+}

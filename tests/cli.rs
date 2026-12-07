@@ -1,0 +1,483 @@
+//! End to end tests: run the real `undo` binary against throwaway projects.
+
+use rusqlite::Connection;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn undo(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_undo"))
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("UNDOABLE_NO_SCHEDULE", "1")
+        .env("UNDOABLE_NO_BACKGROUND", "1")
+        .env(
+            "UNDOABLE_CONFIG_DIR",
+            dir.join(".git").join("undoable-test-config"),
+        )
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDECODE")
+        .output()
+        .unwrap()
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let out = undo(dir, args);
+    assert!(
+        out.status.success(),
+        "undo {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn sh(dir: &Path, cmd: &str, args: &[&str]) {
+    assert!(
+        Command::new(cmd)
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn emails(dir: &Path) -> Vec<String> {
+    let c = Connection::open(dir.join("data/app.db")).unwrap();
+    let mut s = c.prepare("SELECT email FROM users ORDER BY id").unwrap();
+    s.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn columns(dir: &Path) -> Vec<String> {
+    let c = Connection::open(dir.join("data/app.db")).unwrap();
+    let mut s = c
+        .prepare("SELECT name FROM pragma_table_info('users')")
+        .unwrap();
+    s.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A small app: git repo with one commit, an ignored .env and an ignored SQLite database.
+fn app() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    sh(d, "git", &["init", "-q"]);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(d.join("src/app.py"), "print('v1')\n").unwrap();
+    std::fs::write(d.join(".gitignore"), ".env\ndata/\n").unwrap();
+    std::fs::write(d.join(".env"), "STRIPE_KEY=sk_old\n").unwrap();
+    let c = Connection::open(d.join("data/app.db")).unwrap();
+    c.execute_batch(
+        "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, phone TEXT);
+        INSERT INTO users(email, phone) VALUES ('a@x', '1'), ('b@x', '2');
+        CREATE TABLE events(name TEXT);
+        INSERT INTO events VALUES ('boot');",
+    )
+    .unwrap();
+    sh(
+        d,
+        "git",
+        &["-c", "user.name=t", "-c", "user.email=t@t", "add", "."],
+    );
+    sh(
+        d,
+        "git",
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    tmp
+}
+
+/// What an agent might do: break the code, add a file, rotate a key, drop a column, keep getting signups.
+fn break_it(d: &Path) {
+    std::fs::write(d.join("src/app.py"), "print('broken')\n").unwrap();
+    std::fs::write(d.join("src/new.py"), "x = 1\n").unwrap();
+    std::fs::write(d.join(".env"), "STRIPE_KEY=sk_new\nEXTRA=1\n").unwrap();
+    let c = Connection::open(d.join("data/app.db")).unwrap();
+    c.execute_batch(
+        "ALTER TABLE users DROP COLUMN phone;
+        INSERT INTO users(email) VALUES ('c@x'), ('d@x');
+        DELETE FROM users WHERE id = 1;
+        INSERT INTO events VALUES ('signup');",
+    )
+    .unwrap();
+}
+
+#[test]
+fn init_finds_every_layer() {
+    let tmp = app();
+    let out = ok(tmp.path(), &["init"]);
+    assert!(
+        out.contains("git working tree") && out.contains(".env") && out.contains("data/app.db"),
+        "{out}"
+    );
+    let toml = std::fs::read_to_string(tmp.path().join("undoable.toml")).unwrap();
+    assert!(
+        toml.contains("kind = \"sqlite\"") && toml.contains("path = \"data/app.db\""),
+        "{toml}"
+    );
+    assert!(
+        !undo(tmp.path(), &["init"]).status.success(),
+        "second init must refuse without --force"
+    );
+}
+
+#[test]
+fn going_back_restores_everything_and_keeps_new_rows() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    ok(d, &["save", "add", "discount", "codes"]);
+    break_it(d);
+
+    let diff = ok(d, &["diff"]);
+    assert!(
+        diff.contains("src/new.py") && diff.contains("STRIPE_KEY") && diff.contains("users"),
+        "{diff}"
+    );
+    assert!(
+        !diff.contains("sk_new") && !diff.contains("sk_old"),
+        "env values must never be printed: {diff}"
+    );
+
+    let out = ok(d, &["to", "last"]);
+    assert!(out.contains("3 new rows kept"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(d.join("src/app.py")).unwrap(),
+        "print('v1')\n"
+    );
+    assert!(!d.join("src/new.py").exists());
+    assert_eq!(
+        std::fs::read_to_string(d.join(".env")).unwrap(),
+        "STRIPE_KEY=sk_old\n"
+    );
+    assert_eq!(
+        columns(d),
+        ["id", "email", "phone"],
+        "the dropped column is back"
+    );
+    assert_eq!(
+        emails(d),
+        ["a@x", "b@x", "c@x", "d@x"],
+        "deleted row is back and new signups are kept"
+    );
+
+    // git history and the user's index are untouched
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "?? .claude/\n?? .cursor/\n?? AGENTS.md\n?? undoable.toml"
+    );
+}
+
+#[test]
+fn exact_drops_new_rows() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    ok(d, &["save"]);
+    break_it(d);
+    ok(d, &["to", "last", "--exact"]);
+    assert_eq!(emails(d), ["a@x", "b@x"]);
+}
+
+#[test]
+fn going_back_can_be_undone() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    ok(d, &["save", "before"]);
+    break_it(d);
+    let out = ok(d, &["to", "last"]);
+    let safety = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Changed your mind? undo to "))
+        .unwrap()
+        .to_string();
+    ok(d, &["to", &safety]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("src/app.py")).unwrap(),
+        "print('broken')\n"
+    );
+    assert!(d.join("src/new.py").exists());
+    assert_eq!(
+        std::fs::read_to_string(d.join(".env")).unwrap(),
+        "STRIPE_KEY=sk_new\nEXTRA=1\n"
+    );
+    assert_eq!(columns(d), ["id", "email"]);
+    assert_eq!(emails(d), ["b@x", "c@x", "d@x"]);
+}
+
+#[test]
+fn run_saves_first_and_passes_the_exit_code() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let out = undo(d, &["run", "sh", "-c", "exit 3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("To go back: undo to sp_"));
+    let log = ok(d, &["log", "--json"]);
+    let list: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(list[0]["message"], "before: sh -c exit 3");
+}
+
+#[test]
+fn savepoints_are_read_only_and_partial_saves_leave_nothing() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let out = ok(d, &["save"]);
+    let id = out.split_whitespace().nth(1).unwrap().to_string();
+    let manifest = d
+        .join(".undoable/savepoints")
+        .join(&id)
+        .join("savepoint.json");
+    assert!(
+        std::fs::metadata(&manifest)
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+
+    std::fs::remove_file(d.join("data/app.db")).unwrap();
+    assert!(!undo(d, &["save"]).status.success());
+    let entries = std::fs::read_dir(d.join(".undoable/savepoints"))
+        .unwrap()
+        .count();
+    assert_eq!(
+        entries, 2,
+        "a failed save must not leave a savepoint behind (init made the first one)"
+    );
+}
+
+#[test]
+fn unknown_savepoint_is_a_clear_error() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let out = undo(d, &["to", "nope"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no savepoint matches nope"));
+}
+
+fn guard(dir: &Path, agent: &str, event: serde_json::Value) -> String {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_undo"))
+        .args(["guard", "--agent", agent])
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("UNDOABLE_NO_BACKGROUND", "1")
+        .env(
+            "UNDOABLE_CONFIG_DIR",
+            dir.join(".git").join("undoable-test-config"),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn count(d: &Path) -> usize {
+    std::fs::read_dir(d.join(".undoable/savepoints"))
+        .unwrap()
+        .count()
+}
+
+#[test]
+fn init_installs_agent_hooks_and_the_guard_saves_before_risky_commands() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let settings = std::fs::read_to_string(d.join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("guard --agent claude"));
+    assert!(
+        std::fs::read_to_string(d.join(".cursor/hooks.json"))
+            .unwrap()
+            .contains("beforeShellExecution")
+    );
+    assert!(
+        std::fs::read_to_string(d.join("AGENTS.md"))
+            .unwrap()
+            .contains("undo to last")
+    );
+    // Running it twice does not add the hooks twice.
+    ok(d, &["hooks"]);
+    let again = std::fs::read_to_string(d.join(".claude/settings.json")).unwrap();
+    assert_eq!(again.matches("guard --agent claude\"").count(), 1);
+
+    let before = count(d);
+    let quiet = guard(
+        d,
+        "claude",
+        serde_json::json!({"cwd": d, "tool_name": "Bash", "tool_input": {"command": "ls -la"}}),
+    );
+    assert!(quiet.is_empty());
+    assert_eq!(count(d), before, "harmless commands make no savepoint");
+
+    let out = guard(
+        d,
+        "claude",
+        serde_json::json!({"cwd": d, "tool_name": "Bash", "tool_input": {"command": "sqlite3 data/app.db 'DELETE FROM users'"}}),
+    );
+    assert!(out.contains("undo to sp_"), "{out}");
+    assert_eq!(count(d), before + 1);
+
+    let out = guard(
+        d,
+        "claude",
+        serde_json::json!({"cwd": d, "tool_name": "Bash", "tool_input": {"command": "git push --force origin main"}}),
+    );
+    assert!(out.contains("\"permissionDecision\":\"ask\""), "{out}");
+
+    let out = guard(
+        d,
+        "cursor",
+        serde_json::json!({"cwd": d, "command": "rm -rf src"}),
+    );
+    assert!(out.contains("\"permission\":\"allow\""), "{out}");
+
+    // Outside a project the guard stays out of the way.
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert!(
+        guard(
+            elsewhere.path(),
+            "claude",
+            serde_json::json!({"tool_input": {"command": "rm -rf build"}})
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn verify_checks_every_layer() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let out = ok(d, &["verify"]);
+    assert!(out.contains("integrity ok"), "{out}");
+    assert!(out.contains("files readable"), "{out}");
+}
+
+/// Needs a disposable Postgres: UNDOABLE_TEST_PG=postgres://user@host:port/ (a database is created and dropped).
+#[test]
+fn postgres_goes_back_and_keeps_new_rows() {
+    let Ok(base) = std::env::var("UNDOABLE_TEST_PG") else {
+        return;
+    };
+    let name = format!("undoable_test_{}", std::process::id());
+    let psql = |db: &str, sql: &str| -> String {
+        let out = Command::new("psql")
+            .args([
+                "-X",
+                "-At",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--dbname",
+                &format!("{base}{db}"),
+                "-c",
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    psql("postgres", &format!("DROP DATABASE IF EXISTS {name}"));
+    psql("postgres", &format!("CREATE DATABASE {name}"));
+    let url = format!("{base}{name}");
+    psql(&name, "CREATE TABLE users (id serial PRIMARY KEY, email text UNIQUE NOT NULL);
+        CREATE TABLE orders (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, user_id int NOT NULL REFERENCES users(id), total int);
+        INSERT INTO users (email) VALUES ('a@x'), ('b@x');
+        INSERT INTO orders (user_id, total) VALUES (1, 10);");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    ok(d, &["init"]);
+    assert!(
+        std::fs::read_to_string(d.join("undoable.toml"))
+            .unwrap()
+            .contains("postgres")
+    );
+    let out = ok(d, &["save", "before cleanup"]);
+    let id = out.split_whitespace().nth(1).unwrap().to_string();
+
+    // The agent's mistake, and a customer who signs up after it.
+    psql(
+        &name,
+        "DELETE FROM orders; DELETE FROM users WHERE email = 'a@x';
+        INSERT INTO users (email) VALUES ('c@x');
+        INSERT INTO orders (user_id, total) SELECT id, 99 FROM users WHERE email = 'c@x';",
+    );
+
+    let out = ok(d, &["to", &id]);
+    assert!(out.contains("new rows kept"), "{out}");
+    assert_eq!(
+        psql(
+            &name,
+            "SELECT string_agg(email, ',' ORDER BY email) FROM users"
+        ),
+        "a@x,b@x,c@x"
+    );
+    assert_eq!(
+        psql(
+            &name,
+            "SELECT string_agg(total::text, ',' ORDER BY total) FROM orders"
+        ),
+        "10,99"
+    );
+    // Sequences moved past the rows that came back, so the app keeps working.
+    psql(
+        &name,
+        "INSERT INTO users (email) VALUES ('d@x'); INSERT INTO orders (user_id, total) VALUES (1, 5);",
+    );
+    assert_eq!(
+        psql(
+            &name,
+            "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 'undoable_keep'"
+        ),
+        "0"
+    );
+
+    let out = ok(d, &["to", &id, "--exact"]);
+    assert!(out.contains("restored exactly"), "{out}");
+    assert_eq!(
+        psql(
+            &name,
+            "SELECT string_agg(email, ',' ORDER BY email) FROM users"
+        ),
+        "a@x,b@x"
+    );
+    ok(d, &["verify"]);
+    psql("postgres", &format!("DROP DATABASE {name}"));
+}

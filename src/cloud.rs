@@ -1,0 +1,255 @@
+//! `undo login` and savepoint sync with the Undoable dashboard.
+//!
+//! Only savepoint details are sent: id, message, who made it, time, and each layer's summary
+//! (file and row counts, table names, env file names and key counts). Never file contents,
+//! database rows or env values.
+
+use crate::store::{Project, Savepoint};
+use crate::ui;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const DEFAULT_API: &str = "https://undoable.pages.dev";
+
+pub fn api() -> String {
+    std::env::var("UNDOABLE_API")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_API.into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Credentials {
+    pub api: String,
+    pub token: String,
+    pub login: String,
+}
+
+pub fn config_dir() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var("UNDOABLE_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .context("could not find a config folder. Set UNDOABLE_CONFIG_DIR.")?;
+    Ok(base.join("undoable"))
+}
+
+fn credentials_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("credentials.json"))
+}
+
+/// Credentials for the current API, if logged in there.
+pub fn load() -> Option<Credentials> {
+    let creds: Credentials =
+        serde_json::from_slice(&std::fs::read(credentials_path().ok()?).ok()?).ok()?;
+    (creds.api == api()).then_some(creds)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("undo/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn open_browser(url: &str) {
+    let cmd = if cfg!(target_os = "macos") {
+        Some(("open", vec![url]))
+    } else if cfg!(windows) {
+        Some(("cmd", vec!["/C", "start", "", url]))
+    } else {
+        Some(("xdg-open", vec![url]))
+    };
+    if let Some((bin, args)) = cmd {
+        let _ = std::process::Command::new(bin)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+#[derive(Deserialize)]
+struct Start {
+    device_code: String,
+    user_code: String,
+    verify_url: String,
+    interval: u64,
+    expires_in: u64,
+}
+
+#[derive(Deserialize)]
+struct Poll {
+    status: String,
+    token: Option<String>,
+    login: Option<String>,
+}
+
+pub fn login(open: bool) -> Result<()> {
+    let api = api();
+    let agent = agent();
+    let start: Start = agent
+        .post(&format!("{api}/api/cli/start"))
+        .call()
+        .with_context(|| format!("could not reach {api}"))?
+        .into_json()?;
+    println!(
+        "Your code: {}",
+        ui::bold(&format!(
+            "{} {}",
+            &start.user_code[..4],
+            &start.user_code[4..]
+        ))
+    );
+    println!("Approve it at {}", start.verify_url);
+    if open {
+        open_browser(&start.verify_url);
+    }
+    println!("{}", ui::dim("Waiting for approval…"));
+    let label = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "undo cli".into());
+    let deadline = Instant::now() + Duration::from_secs(start.expires_in);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(start.interval.max(1)));
+        let res = agent
+            .post(&format!("{api}/api/cli/poll"))
+            .send_json(serde_json::json!({ "device_code": start.device_code, "label": label }));
+        let poll: Poll = match res {
+            Ok(r) => r.into_json()?,
+            Err(ureq::Error::Status(410, _)) => bail!("the code expired. Run undo login again."),
+            Err(ureq::Error::Status(_, r)) => r.into_json()?,
+            Err(e) => return Err(e.into()),
+        };
+        if poll.status == "approved" {
+            let creds = Credentials {
+                api: api.clone(),
+                token: poll.token.context("no token in the answer")?,
+                login: poll.login.unwrap_or_default(),
+            };
+            let path = credentials_path()?;
+            crate::store::write_file(&path, &serde_json::to_vec_pretty(&creds)?, 0o600)?;
+            println!("{} logged in as {}", ui::ok("✓"), ui::bold(&creds.login));
+            println!(
+                "{}",
+                ui::dim(
+                    "New savepoints now show up in your dashboard. Run undo push to send older ones."
+                )
+            );
+            return Ok(());
+        }
+    }
+    bail!("the code expired. Run undo login again.")
+}
+
+pub fn logout() -> Result<()> {
+    let path = credentials_path()?;
+    match load() {
+        Some(creds) => {
+            let _ = agent()
+                .post(&format!("{}/api/cli/logout", creds.api))
+                .set("authorization", &format!("Bearer {}", creds.token))
+                .call();
+            std::fs::remove_file(&path)?;
+            println!("{} logged out of {}", ui::ok("✓"), creds.api);
+        }
+        None => println!("Not logged in."),
+    }
+    Ok(())
+}
+
+pub fn whoami() -> Result<()> {
+    let creds = load().context("not logged in. Run undo login.")?;
+    let res = agent()
+        .get(&format!("{}/api/cli/whoami", creds.api))
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .call();
+    match res {
+        Ok(_) => println!("{} on {}", ui::bold(&creds.login), creds.api),
+        Err(ureq::Error::Status(401, _)) => bail!("this login was revoked. Run undo login again."),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+pub fn project_name(project: &Project) -> String {
+    project.config.cloud.project.clone().unwrap_or_else(|| {
+        project
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "app".into())
+    })
+}
+
+pub fn send(creds: &Credentials, project: &str, sp: &Savepoint) -> Result<()> {
+    let res = agent()
+        .post(&format!("{}/api/cli/savepoints", creds.api))
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .send_json(serde_json::json!({ "project": project, "savepoint": sp }));
+    match res {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(401, _)) => bail!("this login was revoked. Run undo login again."),
+        Err(ureq::Error::Status(code, r)) => bail!(
+            "the dashboard answered {code}: {}",
+            r.into_string().unwrap_or_default()
+        ),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Called after every save. Never fails the save: problems become a one line warning.
+pub fn sync_quietly(project: &Project, sp: &Savepoint) {
+    if !project.config.cloud.sync {
+        return;
+    }
+    let Some(creds) = load() else { return };
+    if let Err(e) = send(&creds, &project_name(project), sp) {
+        eprintln!("{} not synced to the dashboard: {e:#}", ui::warn("!"));
+    }
+    crate::offsite::in_background();
+}
+
+/// Sends the result of `undo verify` to the dashboard. Never fails the caller.
+pub fn report_verify(project: &Project, id: &str, ok: bool, detail: &str) {
+    let Some(creds) = load() else { return };
+    let _ = agent()
+        .post(&format!("{}/api/cli/verify", creds.api))
+        .set("authorization", &format!("Bearer {}", creds.token))
+        .send_json(serde_json::json!({ "project": project_name(project), "id": id, "ok": ok, "detail": detail }));
+}
+
+/// `undo push`: sends every savepoint (or one) to the dashboard. Already synced ones are skipped by the server.
+pub fn push(project: &Project, only: Option<&Savepoint>) -> Result<()> {
+    let creds = load().context("not logged in. Run undo login.")?;
+    let name = project_name(project);
+    let all = match only {
+        Some(sp) => vec![sp.clone()],
+        None => crate::store::list(project)?,
+    };
+    for sp in &all {
+        send(&creds, &name, sp)?;
+    }
+    println!(
+        "{} sent {} savepoints to {} as project {}",
+        ui::ok("✓"),
+        all.len(),
+        creds.api,
+        ui::bold(&name)
+    );
+    Ok(())
+}

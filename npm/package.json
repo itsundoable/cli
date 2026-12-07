@@ -1,0 +1,29 @@
+{
+  "name": "undo-cli",
+  "version": "0.0.1",
+  "description": "Savepoints and undo for your whole app: code, database and env files. Run: npx undo-cli init",
+  "homepage": "https://undoable.pages.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/itsundoable/undo-cli.git"
+  },
+  "bin": {
+    "undo": "bin/undo.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "undo",
+    "rollback",
+    "backup",
+    "savepoint",
+    "database",
+    "claude-code",
+    "cursor",
+    "ai-agents"
+  ]
+}

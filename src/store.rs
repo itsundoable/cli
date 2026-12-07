@@ -1,0 +1,250 @@
+//! The project folder and its savepoints in `.undoable/savepoints/<id>/`.
+
+use crate::config::{CONFIG_FILE, Config, DATA_DIR};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub struct Project {
+    pub root: PathBuf,
+    pub config: Config,
+}
+
+impl Project {
+    /// Finds `undoable.toml` in the current folder or a parent.
+    pub fn find() -> Result<Self> {
+        let mut dir = std::env::current_dir()?;
+        loop {
+            if dir.join(CONFIG_FILE).is_file() {
+                let config = Config::load(&dir)?;
+                return Ok(Self { root: dir, config });
+            }
+            if !dir.pop() {
+                bail!("no {CONFIG_FILE} here or in any parent folder. Run `undo init` first.");
+            }
+        }
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join(DATA_DIR)
+    }
+    pub fn savepoints_dir(&self) -> PathBuf {
+        self.data_dir().join("savepoints")
+    }
+    pub fn savepoint_dir(&self, id: &str) -> PathBuf {
+        self.savepoints_dir().join(id)
+    }
+
+    /// Path from the project root as written in the config, always with forward slashes.
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Savepoint {
+    pub id: String,
+    pub message: String,
+    pub created_at: DateTime<Utc>,
+    /// Who asked for it: "you", an agent name, or whatever UNDOABLE_ACTOR says.
+    pub by: String,
+    /// Made by undoable itself, for example right before `undo to`.
+    #[serde(default)]
+    pub automatic: bool,
+    pub layers: Vec<Layer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "layer", rename_all = "snake_case")]
+pub enum Layer {
+    Code {
+        commit: String,
+        head: Option<String>,
+        files: usize,
+    },
+    Env {
+        files: Vec<EnvFile>,
+    },
+    Sqlite {
+        name: String,
+        path: String,
+        file: String,
+        tables: Vec<TableMark>,
+    },
+    Postgres {
+        name: String,
+        file: String,
+        bytes: u64,
+    },
+}
+
+impl Layer {
+    pub fn label(&self) -> String {
+        match self {
+            Layer::Code { .. } => "code".into(),
+            Layer::Env { .. } => "env".into(),
+            Layer::Sqlite { name, .. } | Layer::Postgres { name, .. } => format!("db:{name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvFile {
+    pub path: String,
+    /// Stored copy inside the savepoint, or None when the file did not exist then.
+    pub stored: Option<String>,
+    pub keys: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableMark {
+    pub name: String,
+    pub rows: i64,
+    /// Highest rowid at save time. Rows above it are "new" when going back. None for WITHOUT ROWID tables.
+    pub max_rowid: Option<i64>,
+}
+
+pub fn actor() -> String {
+    if let Ok(a) = std::env::var("UNDOABLE_ACTOR")
+        && !a.trim().is_empty()
+    {
+        return a.trim().to_string();
+    }
+    if std::env::var_os("CLAUDECODE").is_some() {
+        return "claude code".into();
+    }
+    "you".into()
+}
+
+/// A short id like `sp_8f2a`, longer only if it collides.
+pub fn new_id(project: &Project) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut x = (nanos as u64) ^ ((std::process::id() as u64) << 32);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    let hex = format!("{x:016x}");
+    for len in 4..=16 {
+        let id = format!("sp_{}", &hex[..len]);
+        if !project.savepoint_dir(&id).exists()
+            && !project
+                .savepoints_dir()
+                .join(format!(".{id}.partial"))
+                .exists()
+        {
+            return id;
+        }
+    }
+    format!("sp_{hex}")
+}
+
+pub fn write_manifest(dir: &Path, sp: &Savepoint) -> Result<()> {
+    fs::write(dir.join("savepoint.json"), serde_json::to_vec_pretty(sp)?)?;
+    Ok(())
+}
+
+pub fn load(project: &Project, id: &str) -> Result<Savepoint> {
+    let path = project.savepoint_dir(id).join("savepoint.json");
+    let bytes = fs::read(&path).with_context(|| format!("savepoint {id} not found"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("savepoint {id} is damaged"))
+}
+
+pub fn load_from(path: &Path) -> Result<Savepoint> {
+    serde_json::from_slice(&fs::read(path)?).context("the savepoint details are damaged")
+}
+
+/// All savepoints, oldest first.
+pub fn list(project: &Project) -> Result<Vec<Savepoint>> {
+    let dir = project.savepoints_dir();
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Ok(sp) = load(project, &name) {
+            out.push(sp);
+        }
+    }
+    out.sort_by_key(|s| s.created_at);
+    Ok(out)
+}
+
+/// Accepts a full id, a unique prefix (with or without `sp_`), or `last` for the newest one you made.
+pub fn resolve(project: &Project, wanted: &str) -> Result<Savepoint> {
+    let all = list(project)?;
+    if all.is_empty() {
+        bail!("there are no savepoints yet. Make one with `undo save`.");
+    }
+    if wanted == "last" || wanted == "latest" {
+        return all
+            .iter()
+            .rev()
+            .find(|s| !s.automatic)
+            .or(all.last())
+            .cloned()
+            .context("no savepoints");
+    }
+    let key = if wanted.starts_with("sp_") {
+        wanted.to_string()
+    } else {
+        format!("sp_{wanted}")
+    };
+    let hits: Vec<&Savepoint> = all.iter().filter(|s| s.id.starts_with(&key)).collect();
+    match hits.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => bail!("no savepoint matches {wanted}. See `undo log`."),
+        many => bail!(
+            "{wanted} matches {} savepoints. Type more of the id.",
+            many.len()
+        ),
+    }
+}
+
+/// Savepoint files are written once. Make them read only so nothing edits them by accident.
+pub fn seal(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            seal(&path)?;
+        } else {
+            set_mode(&path, 0o400)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_readonly(mode & 0o200 == 0);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+/// Writes a file even if an older copy is read only.
+pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        set_mode(path, 0o600)?;
+    }
+    fs::write(path, bytes).with_context(|| format!("could not write {}", path.display()))?;
+    set_mode(path, mode)
+}
