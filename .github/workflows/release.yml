@@ -181,4 +181,5 @@ jobs:
             echo "undo-cli@$version is already on npm"; exit 0
           fi
           npm version "$version" --no-git-tag-version --allow-same-version
-          npm publish --access public --provenance
+          # Explicit tag: npm refuses to move "latest" to a lower version on its own.
+          npm publish --access public --provenance --tag latest
