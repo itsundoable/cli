@@ -101,7 +101,7 @@ After `undo login`, every savepoint also appears at https://undoable.pages.dev/d
 
 Savepoints live in `.undoable/savepoints/<id>/` with a `savepoint.json` manifest. The folder ignores itself in git. Files are written once and made read only. There is no delete command. Code snapshots are git objects kept alive by `refs/undoable/<id>`.
 
-Without `undo login`, savepoints sit on the same machine as the app, so they protect against mistakes, not against losing the machine. With it, the encrypted offsite copies cover that too. Offsite copies are limited to 95 MB per savepoint for now. The Free plan includes 2 GB per account; when it is full, new copies pause and nothing is charged.
+Without `undo login`, savepoints sit on the same machine as the app, so they protect against mistakes, not against losing the machine. With it, the encrypted offsite copies cover that too. Offsite copies are limited to 95 MB per savepoint for now. The Free plan includes 2 GB per account, Pro 100 GB and Team 1 TB (upgrade at https://undoable.pages.dev/dashboard/billing). When the vault is full, new copies pause and nothing is charged.
 
 ## Development
 
