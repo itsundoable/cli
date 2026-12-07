@@ -1,15 +1,24 @@
 # undo
 
-The Undoable command line. The website lives in a separate repo. It saves your whole app as a savepoint and puts it back when something breaks: code, database and env files together, to the same moment.
+Savepoints for your whole app. Before an AI agent drops a table, runs a migration or deletes files, `undo` saves your code, database and env files together. If it goes wrong, one command puts all three back to the same moment, and the rows your users created since are kept.
 
 ```bash
-undo login                     # once per machine: dashboard and offsite copies
 undo init                      # once per project. From here on it is automatic
-undo save "add discount codes" # save by hand whenever you like
-undo diff                      # what changed since the last savepoint
-undo to last                   # go back, keeping rows created since
-undo log                       # list savepoints
+undo to last                   # something broke: go back
 ```
+
+That is all most people need. The rest:
+
+```bash
+undo save "add discount codes" # save by hand
+undo diff                      # what changed since the last savepoint
+undo log                       # list savepoints
+undo login                     # optional: dashboard and encrypted offsite copies
+```
+
+- Works offline with no account. Nothing leaves your machine unless you run `undo login`.
+- One small binary. Savepoints are plain files: git objects, env copies, SQLite and `pg_dump` files.
+- Hooks for Claude Code and Cursor, and an `AGENTS.md` note for every other agent.
 
 ## Install
 
@@ -38,12 +47,6 @@ npx undo-cli init
 ```
 
 Builds: macOS (Apple Silicon and Intel), Linux (x86_64 and ARM64, static), Windows (x86_64). Every download is checked against its SHA-256. From source: `cargo install --path .` with Rust 1.88 or newer.
-
-## Releasing
-
-Bump `version` in `Cargo.toml` (run `cargo build` so `Cargo.lock` follows), commit and push to main. That is the whole release.
-
-`.github/workflows/release.yml` notices a version without a tag, builds all five targets, creates the tag and a GitHub Release with them, and, when the secrets exist, updates the Homebrew tap (`HOMEBREW_TAP_TOKEN`, write access to `itsundoable/homebrew-tap`) and publishes `undo-cli` to npm (Trusted Publishing with the repository variable `NPM_PUBLISH=true`, or `NPM_TOKEN` for the first publish). The install scripts always take the latest release.
 
 ## What a savepoint holds
 
@@ -112,3 +115,9 @@ cargo fmt --check
 ```
 
 The tests run the real binary against throwaway git repos with an `.env` file and a SQLite database.
+
+## Releasing
+
+Bump `version` in `Cargo.toml` (run `cargo build` so `Cargo.lock` follows), commit and push to main. That is the whole release.
+
+`.github/workflows/release.yml` notices a version without a tag, builds all five targets, creates the tag and a GitHub Release with them, and, when the secrets exist, updates the Homebrew tap (`HOMEBREW_TAP_TOKEN`, write access to `itsundoable/homebrew-tap`) and publishes `undo-cli` to npm (Trusted Publishing with the repository variable `NPM_PUBLISH=true`, or `NPM_TOKEN` for the first publish). The install scripts always take the latest release.
