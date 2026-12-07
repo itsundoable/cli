@@ -12,8 +12,9 @@ fn mark(project: &Project) -> String {
     format!("# undoable:{}", project.root.display())
 }
 
+/// Shell quoting, plus `%`, which cron would otherwise turn into a newline.
 fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    format!("'{}'", s.replace('\'', "'\\''").replace('%', "\\%"))
 }
 
 fn read() -> Result<String> {
@@ -115,6 +116,10 @@ pub fn on(project: &Project) -> Result<String> {
         return Ok(at);
     }
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    let root = project.root.to_string_lossy();
+    if [&exe, &*root].iter().any(|s| s.contains(['\n', '\r'])) {
+        bail!("this folder's path has a line break, so it cannot be scheduled");
+    }
     let m = mark(project);
     let line = format!(
         "{} 3 * * * cd {} && {} daily >> .undoable/daily.log 2>&1 {m}\n",

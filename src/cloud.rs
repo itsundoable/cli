@@ -14,12 +14,39 @@ use std::time::{Duration, Instant};
 const DEFAULT_API: &str = "https://undoable.pages.dev";
 
 pub fn api() -> String {
-    std::env::var("UNDOABLE_API")
+    let api = std::env::var("UNDOABLE_API")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_API.into())
         .trim_end_matches('/')
-        .to_string()
+        .to_string();
+    if !is_safe_api(&api) {
+        eprintln!(
+            "{} UNDOABLE_API must use https (plain http is only allowed for localhost)",
+            ui::bad("✗")
+        );
+        std::process::exit(2);
+    }
+    api
+}
+
+/// Tokens only travel over https, or plain http to this machine.
+fn is_safe_api(api: &str) -> bool {
+    if api.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = api.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, p)| {
+        if p.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            host
+        }
+    });
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -271,4 +298,20 @@ pub fn push(project: &Project, only: Option<&Savepoint>) -> Result<()> {
         ui::bold(&name)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_api;
+
+    #[test]
+    fn tokens_only_over_https() {
+        assert!(is_safe_api("https://undoable.pages.dev"));
+        assert!(is_safe_api("http://localhost:8788"));
+        assert!(is_safe_api("http://127.0.0.1"));
+        assert!(!is_safe_api("http://undoable.pages.dev"));
+        assert!(!is_safe_api("http://localhost.evil.com"));
+        assert!(!is_safe_api("http://localhost@evil.com"));
+        assert!(!is_safe_api("ftp://localhost"));
+    }
 }

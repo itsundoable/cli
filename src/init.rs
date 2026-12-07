@@ -138,6 +138,7 @@ pub fn run(force: bool) -> Result<()> {
         database,
     };
     std::fs::write(root.join(CONFIG_FILE), config.render())?;
+    crate::store::private_dir(&root.join(DATA_DIR))?;
     std::fs::create_dir_all(root.join(DATA_DIR).join("savepoints"))?;
     std::fs::write(root.join(DATA_DIR).join(".gitignore"), "*\n")?;
 

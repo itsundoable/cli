@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepoint, Duration)> {
     let start = Instant::now();
+    store::private_dir(&project.data_dir())?;
     std::fs::create_dir_all(project.savepoints_dir())?;
     let id = store::new_id(project);
     // Written under a hidden name and renamed at the end, so a failed save never looks like a savepoint.

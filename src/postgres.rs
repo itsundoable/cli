@@ -16,6 +16,57 @@ pub fn resolve_url(project: &Project, url: &str) -> Result<String> {
     }
 }
 
+/// Splits the password out of a `postgres://user:password@host/db` URL, so it can go to the
+/// Postgres tools through PGPASSWORD instead of their command line, which other users can see.
+fn split_password(url: &str) -> (String, Option<String>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), None);
+    };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return (url.to_string(), None);
+    };
+    let Some((user, password)) = userinfo.split_once(':') else {
+        return (url.to_string(), None);
+    };
+    (
+        format!("{scheme}://{user}@{host}{tail}"),
+        Some(percent_decode(password)),
+    )
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A Postgres client command connected to `url`, with the password passed privately.
+fn tool(bin: &str, url: &str) -> Command {
+    let (url, password) = split_password(url);
+    let mut c = Command::new(bin);
+    if let Some(p) = password {
+        c.env("PGPASSWORD", p);
+    }
+    c.arg("--dbname").arg(url);
+    c
+}
+
 fn run(mut c: Command, what: &str) -> Result<()> {
     let out = c
         .output()
@@ -31,11 +82,9 @@ pub fn save(project: &Project, name: &str, url: &str, dir: &Path) -> Result<Laye
     let file = format!("db/{name}.pgdump");
     let dest = dir.join(&file);
     std::fs::create_dir_all(dest.parent().unwrap())?;
-    let mut c = Command::new("pg_dump");
+    let mut c = tool("pg_dump", &url);
     c.args(["--format=custom", "--no-owner", "--no-privileges", "--file"])
-        .arg(&dest)
-        .arg("--dbname")
-        .arg(&url);
+        .arg(&dest);
     run(c, "pg_dump")?;
     let bytes = std::fs::metadata(&dest)?.len();
     Ok(Layer::Postgres {
@@ -46,18 +95,8 @@ pub fn save(project: &Project, name: &str, url: &str, dir: &Path) -> Result<Laye
 }
 
 fn psql(url: &str, sql: &str) -> Result<String> {
-    let out = Command::new("psql")
-        .args([
-            "-X",
-            "-q",
-            "-At",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "--dbname",
-            url,
-            "-c",
-            sql,
-        ])
+    let out = tool("psql", url)
+        .args(["-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql])
         .output()
         .context("could not run psql. Install the Postgres client tools.")?;
     if !out.status.success() {
@@ -172,16 +211,38 @@ pub fn restore(project: &Project, url: &str, dump: &Path, keep_new: bool) -> Res
 }
 
 fn restore_dump(url: &str, dump: &Path) -> Result<()> {
-    let mut c = Command::new("pg_restore");
+    let mut c = tool("pg_restore", url);
     c.args([
         "--clean",
         "--if-exists",
         "--no-owner",
         "--no-privileges",
         "--single-transaction",
-        "--dbname",
     ])
-    .arg(url)
     .arg(dump);
     run(c, "pg_restore")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_password;
+
+    #[test]
+    fn keeps_the_password_off_the_command_line() {
+        assert_eq!(
+            split_password("postgres://app:s%40cret:x@db.local:5432/shop?sslmode=require"),
+            (
+                "postgres://app@db.local:5432/shop?sslmode=require".into(),
+                Some("s@cret:x".into())
+            )
+        );
+        assert_eq!(
+            split_password("postgresql://app@db/shop"),
+            ("postgresql://app@db/shop".into(), None)
+        );
+        assert_eq!(
+            split_password("host=db dbname=shop"),
+            ("host=db dbname=shop".into(), None)
+        );
+    }
 }
