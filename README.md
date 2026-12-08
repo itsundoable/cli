@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/logo.svg" width="96" height="96" alt="Undoable logo">
+  <a href="https://undoable.dev"><img src=".github/banner.png" alt="undo: savepoints for your whole app. An agent runs DROP TABLE users, then undo to last brings code, database and .env back in 0.1s."></a>
 </p>
 
 <h1 align="center">undo</h1>
