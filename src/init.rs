@@ -127,6 +127,8 @@ pub fn run(force: bool) -> Result<()> {
         match scheme.as_str() {
             "postgres" | "postgresql" => Some(DatabaseKind::Postgres),
             "mysql" | "mariadb" => Some(DatabaseKind::Mysql),
+            "redis" | "rediss" => Some(DatabaseKind::Redis),
+            "mongodb" | "mongodb+srv" => Some(DatabaseKind::Mongodb),
             _ => None,
         }
     });
@@ -138,6 +140,7 @@ pub fn run(force: bool) -> Result<()> {
             url: Some("env:DATABASE_URL".into()),
         });
     }
+    let more_notes = more_databases(&root, &env, &mut database);
 
     // Data folders git ignores, minus what the database and env layers already save.
     let mut owned: Vec<String> = env.clone();
@@ -219,6 +222,15 @@ pub fn run(force: bool) -> Result<()> {
             DatabaseKind::Sqlite => format!("sqlite {}", db.path.as_deref().unwrap_or("")),
             DatabaseKind::Postgres => "postgres from DATABASE_URL".into(),
             DatabaseKind::Mysql => "mysql from DATABASE_URL".into(),
+            DatabaseKind::Redis | DatabaseKind::Mongodb => format!(
+                "{} from {}",
+                if db.kind == DatabaseKind::Redis {
+                    "redis"
+                } else {
+                    "mongodb"
+                },
+                db.url.as_deref().unwrap_or("").trim_start_matches("env:")
+            ),
         };
         println!("  {} db {:<6} {what}", mark(true), db.name);
     }
@@ -235,6 +247,9 @@ pub fn run(force: bool) -> Result<()> {
                 volumes.join(", ")
             ))
         );
+    }
+    for n in more_notes {
+        println!("  {} {}", ui::warn("!"), ui::dim(&n));
     }
     println!();
     crate::hooks::install(&root)?;
@@ -327,4 +342,69 @@ fn project_name(root: &std::path::Path) -> String {
     } else {
         clean
     }
+}
+
+/// Redis and MongoDB under the names hosts and frameworks give them. Returns notes to show.
+fn more_databases(root: &Path, env: &[String], database: &mut Vec<DatabaseConfig>) -> Vec<String> {
+    let value = |name: &str| {
+        let mut v = std::env::var(name).ok();
+        for f in env {
+            if let Ok(text) = std::fs::read_to_string(root.join(f))
+                && let Some(x) = envfiles::parse(&text).remove(name)
+            {
+                v = Some(x);
+            }
+        }
+        v
+    };
+    let groups: [(DatabaseKind, &str, &[&str], &[&str]); 2] = [
+        (
+            DatabaseKind::Redis,
+            "redis",
+            &["redis", "rediss", "valkey", "valkeys"],
+            &[
+                "REDIS_URL",
+                "UPSTASH_REDIS_URL",
+                "KV_URL",
+                "REDIS_TLS_URL",
+                "VALKEY_URL",
+            ],
+        ),
+        (
+            DatabaseKind::Mongodb,
+            "mongo",
+            &["mongodb", "mongodb+srv"],
+            &["MONGODB_URI", "MONGODB_URL", "MONGO_URL", "MONGO_URI"],
+        ),
+    ];
+    for (kind, name, schemes, vars) in groups {
+        if database.iter().any(|d| d.kind == kind) {
+            continue;
+        }
+        let found = vars.iter().find(|v| {
+            value(v).is_some_and(|u| {
+                let scheme = u.split("://").next().unwrap_or("").to_ascii_lowercase();
+                schemes.contains(&scheme.as_str())
+            })
+        });
+        if let Some(var) = found {
+            database.push(DatabaseConfig {
+                name: name.into(),
+                kind,
+                path: None,
+                url: Some(format!("env:{var}")),
+            });
+        }
+    }
+    let mut notes = vec![];
+    if !database.iter().any(|d| d.kind == DatabaseKind::Redis)
+        && ["UPSTASH_REDIS_REST_URL", "KV_REST_API_URL"]
+            .iter()
+            .any(|v| value(v).is_some())
+    {
+        notes.push(
+            "Upstash REST URL found, but saving needs the rediss:// URL. Add it as REDIS_URL from the Upstash console.".into(),
+        );
+    }
+    notes
 }

@@ -104,7 +104,7 @@ fn clean_url(url: &str) -> (String, bool) {
     }
 }
 
-mod tls {
+pub(super) mod tls {
     use rustls::DigitallySignedStruct;
     use rustls::SignatureScheme;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};

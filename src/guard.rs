@@ -79,11 +79,6 @@ fn irreversible() -> &'static [Regex] {
             r"\bwrangler\s+d1\s+migrations\s+apply\b.*--remote\b",
             r"\bturso\s+db\s+(destroy|delete)\b",
             r"\bfirebase\s+(firestore:delete|database:(remove|set|update)|projects:delete)\b",
-            // MongoDB and Redis are not in savepoints.
-            r"\bdb\.(\w+|getcollection\([^)]*\))\.(drop|deletemany|deleteone|remove|updatemany)\s*\(",
-            r"\bdropdatabase\s*\(",
-            r"\b(flushall|flushdb)\b",
-            r"\bredis-cli\b.*\s(del|unlink)\s",
             // Docker volumes hold whole local databases.
             r"\bdocker\s+volume\s+(rm|remove|prune)\b",
             r"\bdocker(\s+|-)compose\b.*\bdown\b.*\s(-v|--volumes)(\s|$)",
@@ -130,6 +125,46 @@ fn infra_undoable() -> &'static [Regex] {
 }
 
 // ---- end infra ----
+
+/// Redis writes: undoable when the project saves its Redis, else save-then-ask.
+fn redis_cmds() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\b(flushall|flushdb)\b",
+            r"\b(redis-cli|valkey-cli)\b.*\s(del|unlink|rename|expire)\s",
+        ])
+    })
+}
+
+/// MongoDB writes: undoable when the project saves its MongoDB, else save-then-ask.
+fn mongo_cmds() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\bdb\.(\w+|getcollection\([^)]*\))\.(drop|deletemany|deleteone|remove|updatemany|updateone|replaceone|dropindex|dropindexes)\s*\(",
+            r"\bdropdatabase\s*\(",
+        ])
+    })
+}
+
+/// Which databases outside SQL this project's savepoints hold.
+#[derive(Clone, Copy, Default)]
+pub struct Covered {
+    pub redis: bool,
+    pub mongo: bool,
+}
+
+impl Covered {
+    fn of(project: &Project) -> Self {
+        use crate::config::DatabaseKind;
+        let has = |k: DatabaseKind| project.config.database.iter().any(|d| d.kind == k);
+        Self {
+            redis: has(DatabaseKind::Redis),
+            mongo: has(DatabaseKind::Mongodb),
+        }
+    }
+}
 
 fn compile(patterns: &[&str]) -> Vec<Regex> {
     patterns
@@ -213,7 +248,7 @@ fn only_reads(part: &str) -> bool {
     }
 }
 
-fn classify_part(part: &str) -> Risk {
+fn classify_part(part: &str, cov: Covered) -> Risk {
     let part = part.trim();
     if part.is_empty() || only_reads(part) || removes_only_rebuilt(part) {
         return Risk::None;
@@ -225,6 +260,18 @@ fn classify_part(part: &str) -> Risk {
     }
     if any(irreversible(), part) || any(infra_irreversible(), part) {
         Risk::Irreversible
+    } else if any(redis_cmds(), part) {
+        if cov.redis {
+            Risk::Undoable
+        } else {
+            Risk::Irreversible
+        }
+    } else if any(mongo_cmds(), part) {
+        if cov.mongo {
+            Risk::Undoable
+        } else {
+            Risk::Irreversible
+        }
     } else if any(sql(), part) || any(undoable(), part) || any(infra_undoable(), part) {
         Risk::Undoable
     } else {
@@ -233,12 +280,16 @@ fn classify_part(part: &str) -> Risk {
 }
 
 pub fn classify(text: &str) -> Risk {
+    classify_in(text, Covered::default())
+}
+
+pub fn classify_in(text: &str, cov: Covered) -> Risk {
     let t = text.to_lowercase();
     // Each command of a chain on its own, so `rm -rf node_modules && rm -rf data` is still caught.
     let chain = t.replace("&&", "\n").replace("||", "\n");
     let risk = chain
         .split(['\n', ';', '|'])
-        .map(classify_part)
+        .map(|p| classify_part(p, cov))
         .max()
         .unwrap_or(Risk::None);
     if risk < Risk::Irreversible && any(remote_sql(), &t) && any(sql(), &t) {
@@ -284,7 +335,10 @@ fn decide(text: &str) -> Verdict {
         return Verdict::Allow(None);
     }
     match Project::find() {
-        Ok(project) => save_first(&project, risk, text),
+        Ok(project) => {
+            let risk = classify_in(text, Covered::of(&project));
+            save_first(&project, risk, text)
+        }
         Err(_) => Verdict::Allow(None),
     }
 }
@@ -615,5 +669,31 @@ mod infra_tests {
             assert_eq!(classify(c), Risk::Irreversible, "{c}");
         }
         assert_eq!(classify("rm terraform.tfstate"), Risk::Undoable);
+    }
+
+    #[test]
+    fn redis_and_mongo_are_undoable_only_when_saved() {
+        let both = Covered {
+            redis: true,
+            mongo: true,
+        };
+        for c in [
+            "redis-cli FLUSHALL",
+            "redis-cli -u $REDIS_URL DEL session:1",
+            "mongosh $MONGODB_URI --eval 'db.users.drop()'",
+            "mongosh --eval \"db.orders.deleteMany({})\"",
+        ] {
+            assert_eq!(classify(c), Risk::Irreversible, "{c}");
+            assert_eq!(classify_in(c, both), Risk::Undoable, "{c}");
+        }
+        let redis_only = Covered {
+            redis: true,
+            mongo: false,
+        };
+        assert_eq!(
+            classify_in("mongosh --eval 'db.x.drop()'", redis_only),
+            Risk::Irreversible
+        );
+        assert_eq!(classify_in("redis-cli get k", both), Risk::None);
     }
 }

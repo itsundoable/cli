@@ -1802,15 +1802,18 @@ name = "undoable"
 version = "0.0.5"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "chacha20poly1305",
  "chrono",
  "clap",
  "flate2",
  "getrandom 0.2.17",
+ "md-5",
  "mysql",
  "postgres",
  "regex-lite",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
