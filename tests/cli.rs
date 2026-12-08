@@ -851,7 +851,13 @@ fn init_tells_every_agent_how_to_go_back() {
     assert!(!d.join(".clinerules").exists());
 
     let settings = std::fs::read_to_string(d.join(".claude/settings.json")).unwrap();
-    assert!(settings.contains("undo guard --agent claude"), "{settings}");
+    // `undo`, or the full path to it when it is not on PATH, but never a bare `guard`.
+    assert!(
+        settings.contains("undo guard --agent claude")
+            || settings.contains("undo\\\" guard --agent claude"),
+        "{settings}"
+    );
+    assert!(!settings.contains("\"guard --agent"), "{settings}");
     assert!(settings.contains("mcp__undoable__undo_save"));
 }
 
