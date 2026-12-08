@@ -3,7 +3,7 @@
 use crate::config::{DatabaseConfig, DatabaseKind};
 use crate::objects::Objects;
 use crate::store::{self, Layer, Project, Savepoint};
-use crate::{code, data, envfiles, infra, pgdump, sqlite};
+use crate::{code, data, envfiles, files, infra, pgdump, sqlite};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,9 @@ pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepo
         }
         if !project.config.env.files.is_empty() {
             layers.push(envfiles::save(project, &partial).context("saving env files")?);
+        }
+        if !project.config.files.paths.is_empty() {
+            layers.push(files::save(project).context("saving files")?);
         }
         if !project.config.database.is_empty() {
             let objs = Objects::open(project)?;
@@ -185,6 +188,11 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                         changed.join(", ")
                     },
                 ));
+            }
+            Layer::Files { .. } => {
+                let (msg, n) = files::go_to(project, layer, &safety)?;
+                lines.push(("files".into(), msg));
+                notes.extend(n);
             }
             Layer::Data {
                 name,

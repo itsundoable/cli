@@ -107,6 +107,13 @@ pub enum Layer {
         lock: Option<String>,
         resources: Vec<crate::infra::Resource>,
     },
+    /// Files git ignores (uploads, data folders), stored as a state tree in `.undoable/objects`.
+    Files {
+        paths: Vec<String>,
+        root: String,
+        files: u64,
+        bytes: u64,
+    },
 }
 
 impl Layer {
@@ -120,6 +127,7 @@ impl Layer {
             Layer::Infra { tool, dir, .. } => {
                 format!("infra:{}", if dir == "." { tool } else { dir })
             }
+            Layer::Files { .. } => "files".into(),
         }
     }
 }

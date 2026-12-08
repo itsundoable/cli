@@ -268,6 +268,16 @@ fn entries_of(project: &Project, id: &str) -> Result<Vec<(String, Vec<u8>)>> {
             }
         }
     }
+    for l in &sp.layers {
+        if let Layer::Files { root, .. } = l {
+            let objs = crate::objects::Objects::open(project)?;
+            for h in crate::files::objects_of(&objs, root)? {
+                if needed.insert(h.clone()) {
+                    entries.push((format!("{OBJECTS}{h}"), objs.get_raw(&h)?));
+                }
+            }
+        }
+    }
     if sp.layers.iter().any(|l| matches!(l, Layer::Code { .. })) {
         let tmp = project.data_dir().join(format!(".{id}.bundle"));
         // Only what the remotes do not have already. Without remotes, the whole history.
@@ -640,5 +650,30 @@ mod tests {
         let mut relabelled = sealed.clone();
         relabelled[..8].copy_from_slice(MAGIC_V1);
         assert!(decrypt(&key, "sp_1", &relabelled).is_err());
+    }
+
+    #[test]
+    fn saved_files_travel_with_the_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("uploads")).unwrap();
+        std::fs::write(root.join("uploads/a.bin"), [1u8, 2, 3]).unwrap();
+        let mut config = crate::config::Config::default();
+        config.code.enabled = false;
+        config.files.paths = vec!["uploads".into()];
+        let project = Project { root, config };
+        let (sp, _) = crate::ops::save(&project, "x", false).unwrap();
+        let entries = entries_of(&project, &sp.id).unwrap();
+
+        // A new machine: nothing of .undoable is there.
+        std::fs::remove_dir_all(project.data_dir()).unwrap();
+        std::fs::remove_dir_all(project.root.join("uploads")).unwrap();
+        install(&project, &sp.id, &pack(&entries)).unwrap();
+        let back = store::load(&project, &sp.id).unwrap();
+        crate::ops::go_to(&project, &back, false).unwrap();
+        assert_eq!(
+            std::fs::read(project.root.join("uploads/a.bin")).unwrap(),
+            [1, 2, 3]
+        );
     }
 }

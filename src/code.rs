@@ -46,6 +46,7 @@ fn toplevel(project: &Project) -> Result<PathBuf> {
 fn owned_paths(project: &Project) -> Vec<String> {
     let mut out = vec![crate::config::DATA_DIR.to_string()];
     out.extend(project.config.env.files.iter().cloned());
+    out.extend(project.config.files.paths.iter().cloned());
     for db in &project.config.database {
         if let Some(p) = &db.path {
             for suffix in ["", "-wal", "-shm", "-journal"] {

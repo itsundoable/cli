@@ -139,7 +139,21 @@ pub fn run(force: bool) -> Result<()> {
         });
     }
 
+    // Data folders git ignores, minus what the database and env layers already save.
+    let mut owned: Vec<String> = env.clone();
+    for db in &database {
+        if let Some(p) = &db.path {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                owned.push(format!("{p}{suffix}"));
+            }
+        }
+    }
+    let found = crate::files::detect(&root, git, &owned);
+
     let config = Config {
+        files: crate::config::FilesConfig {
+            paths: found.paths.clone(),
+        },
         code: CodeConfig { enabled: git },
         env: EnvConfig { files: env },
         cloud: crate::config::CloudConfig {
@@ -174,6 +188,25 @@ pub fn run(force: bool) -> Result<()> {
             config.env.files.join(", ")
         }
     );
+    println!(
+        "  {} files     {}",
+        mark(!config.files.paths.is_empty()),
+        if config.files.paths.is_empty() {
+            ui::dim("no ignored data folders found")
+        } else {
+            config.files.paths.join(", ")
+        }
+    );
+    for p in &found.skipped {
+        println!(
+            "  {} files     {}",
+            ui::dim("·"),
+            ui::dim(&format!(
+                "skipped {p}, over {}. Add it to [files] in undoable.toml to save it.",
+                crate::files::size_text(crate::files::AUTO_LIMIT)
+            ))
+        );
+    }
     if config.database.is_empty() {
         println!(
             "  {} database  {}",

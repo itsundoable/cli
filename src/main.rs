@@ -5,6 +5,7 @@ mod code;
 mod config;
 mod data;
 mod envfiles;
+mod files;
 mod guard;
 mod hooks;
 mod infra;
@@ -486,6 +487,25 @@ fn diff(wanted: &str) -> Result<()> {
                     infra::print_changes(&changes);
                 }
             }
+            Layer::Files { .. } => {
+                let changes = files::diff(&project, layer)?;
+                if changes.is_empty() {
+                    continue;
+                }
+                any = true;
+                println!("\n{}", ui::bold("files"));
+                for (s, path) in changes.iter().take(40) {
+                    let tag = match s {
+                        'A' => ui::ok("added  "),
+                        'D' => ui::bad("deleted"),
+                        _ => ui::warn("changed"),
+                    };
+                    println!("  {tag} {path}");
+                }
+                if changes.len() > 40 {
+                    println!("  {}", ui::dim(&format!("and {} more", changes.len() - 40)));
+                }
+            }
             Layer::Postgres { name, .. } => {
                 any = true;
                 println!(
@@ -522,6 +542,9 @@ fn status() -> Result<()> {
             c.env.files.join(", ")
         }
     );
+    if !c.files.paths.is_empty() {
+        println!("  files     {}", c.files.paths.join(", "));
+    }
     for db in &c.database {
         let what = match db.kind {
             config::DatabaseKind::Sqlite => format!("sqlite {}", db.path.as_deref().unwrap_or("")),

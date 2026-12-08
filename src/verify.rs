@@ -83,6 +83,7 @@ fn check(project: &Project, sp: &Savepoint) -> Vec<(String, Result<String>)> {
             })(),
             Layer::Infra { .. } => crate::objects::Objects::open(project)
                 .and_then(|objs| crate::infra::verify(&objs, layer)),
+            Layer::Files { .. } => crate::files::verify(project, layer),
             Layer::Postgres { file, bytes, .. } => (|| {
                 let path = dir.join(file);
                 let size = std::fs::metadata(&path)
