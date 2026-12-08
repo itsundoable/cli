@@ -183,7 +183,7 @@ fn going_back_restores_everything_and_keeps_new_rows() {
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&status.stdout).trim(),
-        "?? .claude/\n?? .cursor/\n?? AGENTS.md\n?? undoable.toml"
+        "?? .claude/\n?? .cursor/\n?? .mcp.json\n?? AGENTS.md\n?? undoable.toml"
     );
 }
 
@@ -685,4 +685,224 @@ fn files_paths_outside_the_project_are_refused() {
     let out = undo(d, &["save"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("inside the project"));
+}
+
+/// Runs `undo mcp`, sends each message as one line, and returns every line it wrote to stdout.
+fn mcp(dir: &Path, messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_undo"))
+        .arg("mcp")
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("UNDOABLE_NO_BACKGROUND", "1")
+        .env(
+            "UNDOABLE_CONFIG_DIR",
+            dir.join(".git").join("undoable-test-config"),
+        )
+        .env_remove("UNDOABLE_ACTOR")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for m in messages {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON on stdout: {l}")))
+        .collect()
+}
+
+fn call(id: u64, name: &str, args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+}
+
+fn text(reply: &serde_json::Value) -> String {
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn mcp_server_saves_lists_and_goes_back() {
+    use serde_json::json;
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let replies = mcp(
+        d,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "2"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            call(3, "undo_save", json!({"message": "before dropping phone"})),
+            call(4, "undo_list", json!({})),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "nope"}),
+        ],
+    );
+    // The notification gets no reply; everything else gets exactly one, in order.
+    let ids: Vec<u64> = replies.iter().map(|r| r["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert!(
+        replies[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("undo to last")
+    );
+    let names: Vec<&str> = replies[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "undo_save",
+            "undo_list",
+            "undo_diff",
+            "undo_to",
+            "undo_status"
+        ]
+    );
+    let saved = text(&replies[2]);
+    assert!(saved.starts_with("Saved sp_"), "{saved}");
+    let listed = text(&replies[3]);
+    assert!(listed.contains("before dropping phone"), "{listed}");
+    assert!(listed.contains("claude code"), "{listed}");
+    assert_eq!(replies[4]["result"], json!({}));
+    assert_eq!(replies[5]["error"]["code"], -32601);
+
+    // Break things, look at the damage, go back.
+    break_it(d);
+    let replies = mcp(
+        d,
+        &[
+            call(1, "undo_diff", json!({})),
+            call(2, "undo_to", json!({"savepoint": "last"})),
+            call(3, "undo_to", json!({"savepoint": "sp_nothere"})),
+            call(4, "undo_status", json!({})),
+        ],
+    );
+    let diff = text(&replies[0]);
+    assert!(diff.contains("src/app.py"), "{diff}");
+    let back = text(&replies[1]);
+    assert!(back.contains("call undo_to with savepoint \"sp_"), "{back}");
+    assert_eq!(
+        std::fs::read_to_string(d.join("src/app.py")).unwrap(),
+        "print('v1')\n"
+    );
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert!(text(&replies[3]).contains("db app"));
+}
+
+#[test]
+fn init_tells_every_agent_how_to_go_back() {
+    let tmp = app();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join(".github")).unwrap();
+    std::fs::write(d.join("GEMINI.md"), "# My notes\n").unwrap();
+    std::fs::write(
+        d.join(".mcp.json"),
+        r#"{"mcpServers":{"db":{"command":"x"}}}"#,
+    )
+    .unwrap();
+    ok(d, &["init"]);
+    ok(d, &["hooks"]);
+
+    let mcp_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(mcp_json["mcpServers"]["db"]["command"], "x", "kept");
+    assert_eq!(mcp_json["mcpServers"]["undoable"]["args"][0], "mcp");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(cursor["mcpServers"]["undoable"]["args"][0], "mcp");
+
+    let skill = std::fs::read_to_string(d.join(".claude/skills/undo/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: undo\ndescription: "));
+    assert!(skill.contains("undo to last"));
+    assert!(
+        std::fs::read_to_string(d.join(".cursor/rules/undoable.mdc"))
+            .unwrap()
+            .contains("alwaysApply: true")
+    );
+    for f in ["AGENTS.md", "GEMINI.md", ".github/copilot-instructions.md"] {
+        let t = std::fs::read_to_string(d.join(f)).unwrap();
+        assert_eq!(t.matches("<!-- undoable:start -->").count(), 1, "{f}");
+        assert!(t.contains("balikin"), "{f}");
+    }
+    assert!(
+        std::fs::read_to_string(d.join("GEMINI.md"))
+            .unwrap()
+            .starts_with("# My notes\n")
+    );
+    // Agents this project does not use get nothing.
+    assert!(!d.join(".windsurf").exists());
+    assert!(!d.join(".clinerules").exists());
+
+    let settings = std::fs::read_to_string(d.join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("undo guard --agent claude"), "{settings}");
+    assert!(settings.contains("mcp__undoable__undo_save"));
+}
+
+#[test]
+fn guard_saves_before_big_file_edits_only() {
+    use serde_json::json;
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let before = count(d);
+    let edit = |tool: &str, input: serde_json::Value| {
+        guard(
+            d,
+            "claude",
+            json!({"cwd": d, "tool_name": tool, "tool_input": input}),
+        )
+    };
+    // Small edits, new files, code that mentions SQL, and undo itself pass without a savepoint.
+    assert!(
+        edit(
+            "Edit",
+            json!({"file_path": d.join("src/app.py"), "old_string": "v1", "new_string": "v2"})
+        )
+        .is_empty()
+    );
+    assert!(
+        edit(
+            "Write",
+            json!({"file_path": d.join("src/db.py"), "content": "DROP TABLE users; migrate"})
+        )
+        .is_empty()
+    );
+    assert!(edit("mcp__undoable__undo_to", json!({"savepoint": "last"})).is_empty());
+    assert!(
+        edit(
+            "Bash",
+            json!({"command": "undo save \"before drop table users\""})
+        )
+        .is_empty()
+    );
+    assert_eq!(count(d), before);
+
+    let out = edit(
+        "Write",
+        json!({"file_path": d.join(".env"), "content": "X=1\n"}),
+    );
+    assert!(out.contains("undo to sp_"), "{out}");
+    let big = "line\n".repeat(40);
+    let out = edit(
+        "Edit",
+        json!({"file_path": d.join("src/app.py"), "old_string": big, "new_string": ""}),
+    );
+    assert!(out.contains("undo to sp_"), "{out}");
+    assert_eq!(count(d), before + 2);
 }

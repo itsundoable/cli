@@ -1,0 +1,233 @@
+//! `undo mcp`: an MCP server over stdio, so coding agents can save and go back with tools.
+//!
+//! JSON-RPC 2.0, one message per line. stdout carries protocol messages and nothing else.
+
+use crate::store::{self, Layer, Project};
+use crate::{cloud, hooks, ops};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+const PROTOCOL: &str = "2025-06-18";
+const SUPPORTED: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "undo_save",
+            "title": "Save a savepoint",
+            "description": "Save the whole app (code, database, env files) as a savepoint. Call it yourself, without being asked, BEFORE anything risky: migrations, schema changes, deleting or moving files, bulk data edits, editing .env, big rewrites. Cheap: only what changed is stored.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "What you are about to do, e.g. \"before dropping the orders table\"" }
+                },
+                "required": ["message"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "undo_list",
+            "title": "List savepoints",
+            "description": "List recent savepoints, newest first: id, time, who made it, message. Use it to pick the right one when the user wants to go back to a certain moment (\"before the login change\", \"this morning\").",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "How many to show (default 20)" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "undo_diff",
+            "title": "What changed",
+            "description": "Show what changed in code, database and env files since a savepoint (default: the last one). Use it to see what going back would undo, or what you changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "savepoint": { "type": "string", "description": "A savepoint id, or \"last\" (default)" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "undo_to",
+            "title": "Go back to a savepoint",
+            "description": "Go back to a savepoint: code, database and env files are put back. Use it when the user asks to go back, undo, revert, restore or roll back, or says it broke, in any language (\"undo that\", \"balikin\", \"go back to before you broke it\"). Also use it when you broke something. New database rows are kept unless exact is true. Going back is itself undoable: the result names a safety savepoint. Afterwards tell the user in plain words what came back.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "savepoint": { "type": "string", "description": "\"last\" for the newest savepoint, or an id from undo_list" },
+                    "exact": { "type": "boolean", "description": "Also drop database rows created after the savepoint. Only when the user asks for it." }
+                },
+                "required": ["savepoint"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "undo_status",
+            "title": "What is protected",
+            "description": "Show what Undoable protects in this project (code, env files, databases) and the last savepoint.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }
+    ])
+}
+
+pub fn run(dir: Option<PathBuf>) -> Result<i32> {
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        std::env::set_current_dir(dir)?;
+    }
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => handle(&msg),
+            Err(e) => Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
+        };
+        if let Some(reply) = reply {
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+        }
+    }
+    Ok(0)
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// The reply to one message. Notifications (no id) and responses (no method) get none.
+fn handle(msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?.clone();
+    let method = msg.get("method")?.as_str().unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    let result = match method {
+        "initialize" => initialize(&params),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call(name, &args) {
+                Some(Ok(text)) => {
+                    json!({ "content": [{ "type": "text", "text": text }], "isError": false })
+                }
+                Some(Err(e)) => {
+                    json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
+                }
+                None => return Some(error(id, -32602, &format!("unknown tool: {name}"))),
+            }
+        }
+        _ => return Some(error(id, -32601, &format!("method not found: {method}"))),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn initialize(params: &Value) -> Value {
+    if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+        let name = name.to_lowercase();
+        store::set_actor(if name.contains("cursor") {
+            "cursor"
+        } else if name.contains("claude") {
+            "claude code"
+        } else {
+            name.trim()
+        });
+    }
+    let asked = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(PROTOCOL);
+    let version = if SUPPORTED.contains(&asked) {
+        asked
+    } else {
+        PROTOCOL
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": { "name": "undoable", "title": "Undoable", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": hooks::RULES,
+    })
+}
+
+fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn call(name: &str, args: &Value) -> Option<Result<String>> {
+    Some(match name {
+        "undo_save" => save(text_arg(args, "message").unwrap_or("savepoint")),
+        "undo_list" => list(args.get("limit").and_then(Value::as_u64).unwrap_or(20)),
+        "undo_diff" => Project::find()
+            .and_then(|p| crate::diff_text(&p, text_arg(args, "savepoint").unwrap_or("last"))),
+        "undo_to" => go_to(
+            text_arg(args, "savepoint").unwrap_or("last"),
+            args.get("exact").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        "undo_status" => crate::status_text(),
+        _ => return None,
+    })
+}
+
+fn labels(layers: &[Layer]) -> String {
+    layers
+        .iter()
+        .map(Layer::label)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn save(message: &str) -> Result<String> {
+    let project = Project::find()?;
+    let (sp, _) = ops::save(&project, message, false)?;
+    cloud::sync_quietly(&project, &sp);
+    Ok(format!(
+        "Saved {} ({}). To go back here: undo_to {}",
+        sp.id,
+        labels(&sp.layers),
+        sp.id
+    ))
+}
+
+fn list(limit: u64) -> Result<String> {
+    let project = Project::find()?;
+    let all = store::list(&project)?;
+    if all.is_empty() {
+        return Ok("No savepoints yet.".into());
+    }
+    let mut out =
+        String::from("Newest first. \"last\" is the newest one not made by undoable itself.\n");
+    for sp in all.iter().rev().take(limit.clamp(1, 200) as usize) {
+        let when = sp.created_at.with_timezone(&chrono::Local);
+        out += &format!(
+            "{}  {}  {}  {}{}  [{}]\n",
+            sp.id,
+            when.format("%Y-%m-%d %H:%M"),
+            sp.by,
+            sp.message,
+            if sp.automatic { " (automatic)" } else { "" },
+            labels(&sp.layers)
+        );
+    }
+    Ok(out)
+}
+
+fn go_to(wanted: &str, exact: bool) -> Result<String> {
+    let project = Project::find()?;
+    let mut lines = vec![];
+    let r = crate::go_back(&project, wanted, exact, &mut |l| lines.push(l))?;
+    lines.push(format!(
+        "Tell the user in plain words what came back. To undo this, call undo_to with savepoint \"{}\".",
+        r.safety.id
+    ));
+    Ok(lines.join("\n"))
+}

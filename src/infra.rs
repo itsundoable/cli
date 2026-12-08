@@ -440,21 +440,23 @@ pub fn diff(project: &Project, objs: &Objects, layer: &Layer) -> Result<Option<(
     Ok((!c.is_empty()).then(|| (label(&ic), c)))
 }
 
-pub fn print_changes(c: &Changes) {
-    let show = |tag: String, list: &[String]| {
+pub fn changes_text(c: &Changes) -> String {
+    let mut out = String::new();
+    let mut show = |tag: String, list: &[String]| {
         for a in list.iter().take(40) {
-            println!("  {tag} {a}");
+            out += &format!("  {tag} {a}\n");
         }
         if list.len() > 40 {
-            println!("  {}", ui::dim(&format!("and {} more", list.len() - 40)));
+            out += &format!("  {}\n", ui::dim(&format!("and {} more", list.len() - 40)));
         }
     };
     show(ui::ok("new    "), &c.added);
     show(ui::bad("removed"), &c.removed);
     show(ui::warn("changed"), &c.changed);
     for (from, to) in &c.moved {
-        println!("  {} {from} → {to}", ui::warn("moved  "));
+        out += &format!("  {} {from} → {to}\n", ui::warn("moved  "));
     }
+    out
 }
 
 fn tool_cmd(ic: &InfraConfig, what: &str) -> String {
@@ -658,7 +660,8 @@ pub fn restore(
     back.extend(c.moved.iter().map(|(from, _)| from.clone()));
     match still_there(project, &ic, &saved, &back) {
         Some(alive) if !alive.is_empty() => {
-            println!(
+            // stderr: `undo mcp` keeps stdout for protocol messages only.
+            eprintln!(
                 "  {} putting back into {} state: {}",
                 ui::dim("·"),
                 ic.tool.bin(),
@@ -738,7 +741,7 @@ pub fn restore_cmd(project: &Project, target: &Savepoint) -> Result<()> {
             continue;
         }
         println!("{}", ui::bold(&label(&ic)));
-        print_changes(&c);
+        print!("{}", changes_text(&c));
         let Some(saved) = saved.filter(|_| state_only(&then, &now, &c)) else {
             println!(
                 "{} not only the state changed, so pushing it could lose track of real resources. {}",

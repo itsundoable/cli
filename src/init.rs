@@ -275,14 +275,14 @@ pub fn run(force: bool) -> Result<()> {
     println!(
         "{}",
         ui::dim(
-            "From now on your agent saves before every risky command by itself. Undo with: undo to last"
+            "From now on your agent saves before risky work by itself. To go back, just ask it, or run: undo to last"
         )
     );
     if git {
         println!(
             "{}",
             ui::dim(
-                "Commit undoable.toml, AGENTS.md, .claude and .cursor so teammates and cloud agents are covered too."
+                "Commit undoable.toml, AGENTS.md, .mcp.json, .claude and .cursor so teammates and cloud agents are covered too."
             )
         );
     }
