@@ -72,7 +72,7 @@ Going back is itself undoable. Your branches and commits are never touched.
 | | |
 |---|---|
 | **Code** | every file in the folder, except what `.gitignore` skips |
-| **Database** | SQLite and Postgres |
+| **Database** | Postgres, MySQL and SQLite, including Supabase, Neon and PlanetScale |
 | **Env files** | `.env` and friends, values never printed |
 
 ## Commands
@@ -106,8 +106,11 @@ No. It never commits, switches branch or moves `HEAD`. A restore shows up as nor
 **Does it work with any agent?**
 Yes. Claude Code and Cursor get hooks. Codex, Copilot and others read the note in `AGENTS.md`.
 
+**Does saving often fill my disk?**
+No. Each savepoint only stores what changed since the last one, so a hundred savepoints of a big database cost little more than one.
+
 **Can I leave?**
-Any time. Savepoints are plain files in `.undoable/`: git objects, env copies, SQLite and `pg_dump` files.
+Any time. Savepoints live in `.undoable/` in your project, and the CLI is open source.
 
 ## Development
 

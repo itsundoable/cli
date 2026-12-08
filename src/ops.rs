@@ -1,14 +1,15 @@
 //! Save, go back and compare, across every layer in the config.
 
-use crate::config::DatabaseKind;
+use crate::config::{DatabaseConfig, DatabaseKind};
+use crate::objects::Objects;
 use crate::store::{self, Layer, Project, Savepoint};
-use crate::{code, envfiles, postgres, sqlite};
+use crate::{code, data, envfiles, pgdump, sqlite};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
 pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepoint, Duration)> {
     let start = Instant::now();
-    store::private_dir(&project.data_dir())?;
+    project.ensure_data_dir()?;
     std::fs::create_dir_all(project.savepoints_dir())?;
     let id = store::new_id(project);
     // Written under a hidden name and renamed at the end, so a failed save never looks like a savepoint.
@@ -22,22 +23,15 @@ pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepo
         if !project.config.env.files.is_empty() {
             layers.push(envfiles::save(project, &partial).context("saving env files")?);
         }
-        for db in &project.config.database {
-            let layer = match db.kind {
-                DatabaseKind::Sqlite => sqlite::save(
-                    project,
-                    &db.name,
-                    db.path.as_deref().unwrap_or_default(),
-                    &partial,
-                ),
-                DatabaseKind::Postgres => postgres::save(
-                    project,
-                    &db.name,
-                    db.url.as_deref().unwrap_or_default(),
-                    &partial,
-                ),
-            };
-            layers.push(layer.with_context(|| format!("saving database \"{}\"", db.name))?);
+        if !project.config.database.is_empty() {
+            let objs = Objects::open(project)?;
+            let history = store::list(project).unwrap_or_default();
+            for db in &project.config.database {
+                layers.push(
+                    save_db(project, &objs, db, &history)
+                        .with_context(|| format!("saving database \"{}\"", db.name))?,
+                );
+            }
         }
         Ok(layers)
     })();
@@ -66,6 +60,70 @@ pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepo
     Ok((sp, start.elapsed()))
 }
 
+fn kind_name(k: DatabaseKind) -> &'static str {
+    match k {
+        DatabaseKind::Sqlite => "sqlite",
+        DatabaseKind::Postgres => "postgres",
+        DatabaseKind::Mysql => "mysql",
+    }
+}
+
+/// The newest stored snapshot of this database, so unchanged data is not read again.
+fn previous(
+    objs: &Objects,
+    db: &DatabaseConfig,
+    history: &[Savepoint],
+) -> Option<(data::Schema, Vec<data::TableState>)> {
+    history.iter().rev().find_map(|sp| {
+        sp.layers.iter().find_map(|l| match l {
+            Layer::Data {
+                name,
+                kind,
+                schema,
+                tables,
+            } if name == &db.name && kind == kind_name(db.kind) => data::load_schema(objs, schema)
+                .ok()
+                .map(|s| (s, tables.clone())),
+            _ => None,
+        })
+    })
+}
+
+fn save_db(
+    project: &Project,
+    objs: &Objects,
+    db: &DatabaseConfig,
+    history: &[Savepoint],
+) -> Result<Layer> {
+    let mut drv = data::connect(project, db)?;
+    let prev = previous(objs, db, history);
+    let snap = data::capture(drv.as_mut(), objs, prev.as_ref())?;
+    Ok(Layer::Data {
+        name: db.name.clone(),
+        kind: kind_name(db.kind).into(),
+        schema: snap.schema_obj,
+        tables: snap.tables,
+    })
+}
+
+/// The database as it is now, as a snapshot (stored, so the next save can reuse it).
+pub fn snapshot_now(
+    project: &Project,
+    objs: &Objects,
+    name: &str,
+) -> Result<(data::Schema, Vec<data::TableState>)> {
+    let db = project
+        .config
+        .database
+        .iter()
+        .find(|d| d.name == name)
+        .with_context(|| format!("database \"{name}\" is no longer in undoable.toml"))?;
+    let history = store::list(project).unwrap_or_default();
+    let mut drv = data::connect(project, db)?;
+    let snap = data::capture(drv.as_mut(), objs, previous(objs, db, &history).as_ref())?;
+    Ok((snap.schema, snap.tables))
+}
+
 pub struct Restored {
     pub safety: Savepoint,
     pub lines: Vec<(String, String)>,
@@ -79,7 +137,6 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
     let (safety, _) = save(project, &format!("before undo to {}", target.id), true)
         .context("could not save the current state, so nothing was changed")?;
     let target_dir = project.savepoint_dir(&target.id);
-    let safety_dir = project.savepoint_dir(&safety.id);
     let mut lines = vec![];
     let mut notes = vec![];
 
@@ -122,27 +179,95 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     },
                 ));
             }
+            Layer::Data {
+                name,
+                schema,
+                tables,
+                ..
+            } => {
+                let objs = Objects::open(project)?;
+                let db = project
+                    .config
+                    .database
+                    .iter()
+                    .find(|d| &d.name == name)
+                    .with_context(|| {
+                        format!("database \"{name}\" is no longer in undoable.toml")
+                    })?;
+                let target_schema = data::load_schema(&objs, schema)?;
+                let (cur_schema, cur_tables) = match safety.layers.iter().find_map(|l| match l {
+                    Layer::Data {
+                        name: n,
+                        schema,
+                        tables,
+                        ..
+                    } if n == name => Some((schema, tables)),
+                    _ => None,
+                }) {
+                    Some((s, t)) => (data::load_schema(&objs, s)?, t.clone()),
+                    None => (data::Schema::default(), vec![]),
+                };
+                // Earlier snapshots of this database, newest first, to tell new rows from old ones.
+                let older: Vec<Vec<data::TableState>> = store::list(project)?
+                    .into_iter()
+                    .rev()
+                    .filter(|sp| sp.created_at < target.created_at)
+                    .filter_map(|sp| {
+                        sp.layers.into_iter().find_map(|l| match l {
+                            Layer::Data {
+                                name: n, tables, ..
+                            } if &n == name => Some(tables),
+                            _ => None,
+                        })
+                    })
+                    .take(10)
+                    .collect();
+                let seen = data::seen_before(&objs, tables, &older)?;
+                let mut drv = data::connect(project, db)?;
+                let r = data::restore(
+                    drv.as_mut(),
+                    &objs,
+                    (&target_schema, tables),
+                    (&cur_schema, &cur_tables),
+                    keep_new,
+                    &seen,
+                )
+                .with_context(|| format!("putting database \"{name}\" back"))?;
+                let mut msg = if r.back == 0 {
+                    "no changes".to_string()
+                } else {
+                    format!(
+                        "{} {} back",
+                        r.back,
+                        if r.back == 1 { "row" } else { "rows" }
+                    )
+                };
+                if keep_new && r.kept > 0 {
+                    msg += &format!(", {} new kept", r.kept);
+                }
+                if r.skipped > 0 {
+                    msg += &format!(", {} skipped", r.skipped);
+                }
+                lines.push((format!("db {name}"), msg));
+                for n in r.notes {
+                    notes.push(format!("{name}: {n}"));
+                }
+            }
             Layer::Sqlite {
                 name,
                 path,
                 file,
                 tables,
             } => {
-                let current = safety
-                    .layers
-                    .iter()
-                    .find_map(|l| match l {
-                        Layer::Sqlite { name: n, file, .. } if n == name => {
-                            Some(safety_dir.join(file))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let current = sqlite::live_copy(project, path)?;
                 let r = sqlite::restore(
                     project,
                     path,
                     &target_dir.join(file),
-                    &current,
+                    current
+                        .as_ref()
+                        .map(|c| c.path())
+                        .unwrap_or(std::path::Path::new("")),
                     tables,
                     keep_new,
                 )?;
@@ -165,7 +290,7 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     .with_context(|| {
                         format!("database \"{name}\" is no longer in undoable.toml")
                     })?;
-                let r = postgres::restore(
+                let r = pgdump::restore(
                     project,
                     db.url.as_deref().unwrap_or_default(),
                     &target_dir.join(file),

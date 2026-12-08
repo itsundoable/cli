@@ -30,6 +30,18 @@ impl Project {
     pub fn data_dir(&self) -> PathBuf {
         self.root.join(DATA_DIR)
     }
+
+    /// Creates `.undoable` (only this user can open it) and makes sure git never picks it up,
+    /// also in a fresh clone where `undo init` never ran.
+    pub fn ensure_data_dir(&self) -> Result<()> {
+        let dir = self.data_dir();
+        private_dir(&dir)?;
+        let ignore = dir.join(".gitignore");
+        if !ignore.exists() {
+            fs::write(ignore, "*\n")?;
+        }
+        Ok(())
+    }
     pub fn savepoints_dir(&self) -> PathBuf {
         self.data_dir().join("savepoints")
     }
@@ -78,6 +90,13 @@ pub enum Layer {
         file: String,
         bytes: u64,
     },
+    /// Any database, stored as state trees in `.undoable/objects`.
+    Data {
+        name: String,
+        kind: String,
+        schema: String,
+        tables: Vec<crate::data::TableState>,
+    },
 }
 
 impl Layer {
@@ -85,7 +104,9 @@ impl Layer {
         match self {
             Layer::Code { .. } => "code".into(),
             Layer::Env { .. } => "env".into(),
-            Layer::Sqlite { name, .. } | Layer::Postgres { name, .. } => format!("db:{name}"),
+            Layer::Sqlite { name, .. }
+            | Layer::Postgres { name, .. }
+            | Layer::Data { name, .. } => format!("db:{name}"),
         }
     }
 }

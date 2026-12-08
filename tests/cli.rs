@@ -154,7 +154,7 @@ fn going_back_restores_everything_and_keeps_new_rows() {
     );
 
     let out = ok(d, &["to", "last"]);
-    assert!(out.contains("3 new rows kept"), "{out}");
+    assert!(out.contains("3 new kept"), "{out}");
     assert_eq!(
         std::fs::read_to_string(d.join("src/app.py")).unwrap(),
         "print('v1')\n"
@@ -196,6 +196,18 @@ fn exact_drops_new_rows() {
     break_it(d);
     ok(d, &["to", "last", "--exact"]);
     assert_eq!(emails(d), ["a@x", "b@x"]);
+}
+
+#[test]
+fn a_deleted_database_file_comes_back() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    ok(d, &["save"]);
+    std::fs::remove_file(d.join("data/app.db")).unwrap();
+    ok(d, &["to", "last"]);
+    assert_eq!(emails(d), ["a@x", "b@x"]);
+    assert_eq!(columns(d), ["id", "email", "phone"]);
 }
 
 #[test]
@@ -256,7 +268,7 @@ fn savepoints_are_read_only_and_partial_saves_leave_nothing() {
             .readonly()
     );
 
-    std::fs::remove_file(d.join("data/app.db")).unwrap();
+    std::fs::write(d.join("data/app.db"), "not a database").unwrap();
     assert!(!undo(d, &["save"]).status.success());
     let entries = std::fs::read_dir(d.join(".undoable/savepoints"))
         .unwrap()
@@ -380,7 +392,7 @@ fn verify_checks_every_layer() {
     let d = tmp.path();
     ok(d, &["init"]);
     let out = ok(d, &["verify"]);
-    assert!(out.contains("integrity ok"), "{out}");
+    assert!(out.contains("every block intact"), "{out}");
     assert!(out.contains("files readable"), "{out}");
 }
 
@@ -441,7 +453,7 @@ fn postgres_goes_back_and_keeps_new_rows() {
     );
 
     let out = ok(d, &["to", &id]);
-    assert!(out.contains("new rows kept"), "{out}");
+    assert!(out.contains("2 new kept"), "{out}");
     assert_eq!(
         psql(
             &name,
@@ -470,7 +482,10 @@ fn postgres_goes_back_and_keeps_new_rows() {
     );
 
     let out = ok(d, &["to", &id, "--exact"]);
-    assert!(out.contains("restored exactly"), "{out}");
+    assert!(
+        out.contains("rows back") && !out.contains("new kept"),
+        "{out}"
+    );
     assert_eq!(
         psql(
             &name,
@@ -480,4 +495,64 @@ fn postgres_goes_back_and_keeps_new_rows() {
     );
     ok(d, &["verify"]);
     psql("postgres", &format!("DROP DATABASE {name}"));
+}
+
+/// Needs a disposable MySQL database: UNDOABLE_TEST_MYSQL=mysql://user:pass@host:port/db (its tables are replaced).
+#[test]
+fn mysql_goes_back_and_keeps_new_rows() {
+    use mysql::prelude::Queryable;
+    let Ok(url) = std::env::var("UNDOABLE_TEST_MYSQL") else {
+        return;
+    };
+    let mut c = mysql::Conn::new(mysql::Opts::from_url(&url).unwrap()).unwrap();
+    let mut sql = |q: &str| -> Vec<String> {
+        c.query::<Option<String>, _>(q)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.unwrap_or_default())
+            .collect()
+    };
+    sql("SET FOREIGN_KEY_CHECKS = 0");
+    sql("DROP TABLE IF EXISTS orders, users, notes");
+    sql("SET FOREIGN_KEY_CHECKS = 1");
+    sql(
+        "CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(50) UNIQUE NOT NULL, phone VARCHAR(20))",
+    );
+    sql(
+        "CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, total INT, FOREIGN KEY (user_id) REFERENCES users(id))",
+    );
+    sql("CREATE TABLE notes (body TEXT)");
+    sql("INSERT INTO users (email, phone) VALUES ('a@x', '1'), ('b@x', '2')");
+    sql("INSERT INTO orders (user_id, total) VALUES (1, 10)");
+    sql("INSERT INTO notes VALUES ('keep'), ('keep')");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    ok(d, &["init"]);
+    assert!(
+        std::fs::read_to_string(d.join("undoable.toml"))
+            .unwrap()
+            .contains("mysql")
+    );
+    ok(d, &["save", "before cleanup"]);
+
+    sql("ALTER TABLE users DROP COLUMN phone");
+    sql("SET FOREIGN_KEY_CHECKS = 0");
+    sql("DROP TABLE orders");
+    sql("SET FOREIGN_KEY_CHECKS = 1");
+    sql("DELETE FROM users WHERE email = 'a@x'");
+    sql("INSERT INTO users (email) VALUES ('c@x')");
+    sql("DELETE FROM notes");
+
+    let out = ok(d, &["to", "last"]);
+    assert!(out.contains("1 new kept"), "{out}");
+    assert_eq!(
+        sql("SELECT CONCAT(email, ':', IFNULL(phone, '-')) FROM users ORDER BY email"),
+        ["a@x:1", "b@x:2", "c@x:-"]
+    );
+    assert_eq!(sql("SELECT CAST(total AS CHAR) FROM orders"), ["10"]);
+    assert_eq!(sql("SELECT body FROM notes"), ["keep", "keep"]);
+    sql("INSERT INTO orders (user_id, total) VALUES (1, 5)");
+    ok(d, &["verify"]);
 }

@@ -69,6 +69,7 @@ pub struct EnvConfig {
 pub enum DatabaseKind {
     Sqlite,
     Postgres,
+    Mysql,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +79,7 @@ pub struct DatabaseConfig {
     /// SQLite: path to the database file, relative to the project root.
     #[serde(default)]
     pub path: Option<String>,
-    /// Postgres: a connection URL, or `env:NAME` to read it from the environment or the env files.
+    /// Postgres and MySQL: a connection URL, or `env:NAME` to read it from the environment or the env files.
     #[serde(default)]
     pub url: Option<String>,
 }
@@ -95,7 +96,7 @@ impl Config {
                 DatabaseKind::Sqlite if db.path.is_none() => {
                     anyhow::bail!("database \"{}\" needs a path", db.name)
                 }
-                DatabaseKind::Postgres if db.url.is_none() => {
+                DatabaseKind::Postgres | DatabaseKind::Mysql if db.url.is_none() => {
                     anyhow::bail!("database \"{}\" needs a url", db.name)
                 }
                 _ => {}
@@ -122,6 +123,7 @@ impl Config {
                 match db.kind {
                     DatabaseKind::Sqlite => "sqlite",
                     DatabaseKind::Postgres => "postgres",
+                    DatabaseKind::Mysql => "mysql",
                 }
             );
             if let Some(p) = &db.path {
@@ -140,7 +142,7 @@ impl Config {
             self.cloud.sync, self.cloud.offsite
         );
         if self.database.is_empty() {
-            s += "\n# Add a database:\n# [[database]]\n# name = \"app\"\n# kind = \"sqlite\"      # or \"postgres\" with url = \"env:DATABASE_URL\"\n# path = \"data/app.db\"\n";
+            s += "\n# Add a database:\n# [[database]]\n# name = \"app\"\n# kind = \"sqlite\"      # or \"postgres\" / \"mysql\" with url = \"env:DATABASE_URL\"\n# path = \"data/app.db\"\n";
         }
         s
     }

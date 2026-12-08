@@ -1,9 +1,10 @@
-//! Postgres layer: `pg_dump` in custom format, restored with `pg_restore --clean`.
+//! Savepoints made before 0.1 stored Postgres as a `pg_dump` archive. This puts them back with
+//! `pg_restore --clean`.
 //! Going back restores the database to the savepoint. Rows created since are copied aside first
 //! and put back afterwards (unless --exact), so customers who signed up after the savepoint stay.
 
 use crate::envfiles;
-use crate::store::{Layer, Project};
+use crate::store::Project;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
@@ -75,23 +76,6 @@ fn run(mut c: Command, what: &str) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(())
-}
-
-pub fn save(project: &Project, name: &str, url: &str, dir: &Path) -> Result<Layer> {
-    let url = resolve_url(project, url)?;
-    let file = format!("db/{name}.pgdump");
-    let dest = dir.join(&file);
-    std::fs::create_dir_all(dest.parent().unwrap())?;
-    let mut c = tool("pg_dump", &url);
-    c.args(["--format=custom", "--no-owner", "--no-privileges", "--file"])
-        .arg(&dest);
-    run(c, "pg_dump")?;
-    let bytes = std::fs::metadata(&dest)?.len();
-    Ok(Layer::Postgres {
-        name: name.into(),
-        file,
-        bytes,
-    })
 }
 
 fn psql(url: &str, sql: &str) -> Result<String> {

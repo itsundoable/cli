@@ -122,10 +122,18 @@ pub fn run(force: bool) -> Result<()> {
             pg_url = Some(v);
         }
     }
-    if pg_url.is_some_and(|u| u.starts_with("postgres://") || u.starts_with("postgresql://")) {
+    let kind = pg_url.as_deref().and_then(|u| {
+        let scheme = u.split("://").next()?.to_ascii_lowercase();
+        match scheme.as_str() {
+            "postgres" | "postgresql" => Some(DatabaseKind::Postgres),
+            "mysql" | "mariadb" => Some(DatabaseKind::Mysql),
+            _ => None,
+        }
+    });
+    if let Some(kind) = kind {
         database.push(DatabaseConfig {
             name: "main".into(),
-            kind: DatabaseKind::Postgres,
+            kind,
             path: None,
             url: Some("env:DATABASE_URL".into()),
         });
@@ -176,6 +184,7 @@ pub fn run(force: bool) -> Result<()> {
         let what = match db.kind {
             DatabaseKind::Sqlite => format!("sqlite {}", db.path.as_deref().unwrap_or("")),
             DatabaseKind::Postgres => "postgres from DATABASE_URL".into(),
+            DatabaseKind::Mysql => "mysql from DATABASE_URL".into(),
         };
         println!("  {} db {:<6} {what}", mark(true), db.name);
     }

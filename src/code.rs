@@ -61,7 +61,8 @@ fn tree_of_worktree(project: &Project, tag: &str) -> Result<String> {
     let _ = std::fs::remove_file(&index);
     let mut add = git(&project.root);
     add.env("GIT_INDEX_FILE", &index)
-        .args(["add", "--all", "--", "."]);
+        .args(["add", "--all", "--", "."])
+        .arg(format!(":(exclude){}", crate::config::DATA_DIR));
     let mut drop = git(&project.root);
     drop.env("GIT_INDEX_FILE", &index)
         .args(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"])

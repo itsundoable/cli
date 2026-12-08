@@ -3,16 +3,19 @@
 mod cloud;
 mod code;
 mod config;
+mod data;
 mod envfiles;
 mod guard;
 mod hooks;
 mod init;
+mod objects;
 mod offsite;
 mod ops;
-mod postgres;
+mod pgdump;
 mod schedule;
 mod sqlite;
 mod store;
+mod tree;
 mod ui;
 mod verify;
 
@@ -416,6 +419,52 @@ fn diff(wanted: &str) -> Result<()> {
                     }
                 }
             }
+            Layer::Data {
+                name,
+                schema,
+                tables,
+                ..
+            } => {
+                let objs = objects::Objects::open(&project)?;
+                let then = data::load_schema(&objs, schema)?;
+                let now = ops::snapshot_now(&project, &objs, name)?;
+                let changes = data::compare(&objs, (&then, tables), (&now.0, &now.1))?;
+                if changes.is_empty() {
+                    continue;
+                }
+                any = true;
+                println!("\n{} {name}", ui::bold("db"));
+                for t in changes {
+                    match (t.then, t.now) {
+                        (None, Some(n)) => {
+                            println!("  {} table {} ({n} rows)", ui::ok("added  "), t.name)
+                        }
+                        (Some(_), None) => println!("  {} table {}", ui::bad("dropped"), t.name),
+                        (Some(a), Some(b)) => {
+                            let mut parts = vec![];
+                            if t.reshaped {
+                                parts.push("columns changed".to_string());
+                            }
+                            if t.added > 0 {
+                                parts.push(format!("{} new", t.added));
+                            }
+                            if t.changed > 0 {
+                                parts.push(format!("{} changed", t.changed));
+                            }
+                            if t.removed > 0 {
+                                parts.push(format!("{} deleted", t.removed));
+                            }
+                            println!(
+                                "  {} {}  {a} → {b} rows, {}",
+                                ui::warn("changed"),
+                                t.name,
+                                parts.join(", ")
+                            );
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
             Layer::Postgres { name, .. } => {
                 any = true;
                 println!(
@@ -455,8 +504,13 @@ fn status() -> Result<()> {
     for db in &c.database {
         let what = match db.kind {
             config::DatabaseKind::Sqlite => format!("sqlite {}", db.path.as_deref().unwrap_or("")),
-            config::DatabaseKind::Postgres => format!(
-                "postgres {}",
+            config::DatabaseKind::Postgres | config::DatabaseKind::Mysql => format!(
+                "{} {}",
+                if db.kind == config::DatabaseKind::Mysql {
+                    "mysql"
+                } else {
+                    "postgres"
+                },
                 db.url
                     .as_deref()
                     .filter(|u| u.starts_with("env:"))

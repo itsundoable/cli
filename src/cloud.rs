@@ -223,11 +223,35 @@ pub fn project_name(project: &Project) -> String {
     })
 }
 
+/// The savepoint as the dashboard sees it: names and counts. Never contents, and never the
+/// hashes of stored blocks either.
+fn summary(sp: &Savepoint) -> serde_json::Value {
+    let mut v = serde_json::to_value(sp).unwrap_or_default();
+    if let Some(layers) = v.get_mut("layers").and_then(|l| l.as_array_mut()) {
+        for l in layers {
+            if l.get("layer").and_then(|x| x.as_str()) != Some("data") {
+                continue;
+            }
+            if let Some(o) = l.as_object_mut() {
+                o.remove("schema");
+                if let Some(tables) = o.get_mut("tables").and_then(|t| t.as_array_mut()) {
+                    for t in tables {
+                        if let Some(t) = t.as_object_mut() {
+                            t.retain(|k, _| k == "name" || k == "rows");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
 pub fn send(creds: &Credentials, project: &str, sp: &Savepoint) -> Result<()> {
     let res = agent()
         .post(&format!("{}/api/cli/savepoints", creds.api))
         .set("authorization", &format!("Bearer {}", creds.token))
-        .send_json(serde_json::json!({ "project": project, "savepoint": sp }));
+        .send_json(serde_json::json!({ "project": project, "savepoint": summary(sp) }));
     match res {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(401, _)) => bail!("this login was revoked. Run undo login again."),

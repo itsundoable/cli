@@ -1,11 +1,10 @@
-//! SQLite layer. Saving uses SQLite's online backup, so it is safe while the app is running.
-//! Going back restores the backup, then copies rows created after the savepoint (rowid above the
-//! saved maximum) from the pre restore copy, so signups that came in meanwhile are kept.
+//! Savepoints made before 0.1 stored SQLite as whole file backups. This puts them back: the
+//! backup is restored, then rows created after the savepoint (rowid above the saved maximum) are
+//! copied from the present database, so signups that came in meanwhile are kept.
 
-use crate::store::{Layer, Project, TableMark};
-use anyhow::{Context, Result, bail};
+use crate::store::{Project, TableMark};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, DatabaseName, OpenFlags};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 fn q(name: &str) -> String {
@@ -122,40 +121,20 @@ fn private_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("could not create {}", path.display()))
 }
 
-pub fn save(project: &Project, name: &str, rel: &str, dir: &Path) -> Result<Layer> {
-    let src = project.path(rel);
-    if !src.is_file() {
-        bail!("database \"{name}\" not found at {rel}");
+/// A private copy of the live database, for old savepoints that merge new rows from a file.
+pub fn live_copy(project: &Project, rel: &str) -> Result<Option<Snapshot>> {
+    let live = project.path(rel);
+    if !live.is_file() {
+        return Ok(None);
     }
-    let conn = open_ro(&src)?;
-    let file = format!("db/{name}.sqlite.gz");
-    let dest = dir.join(&file);
-    std::fs::create_dir_all(dest.parent().unwrap())?;
-    // Back up to a private temporary file, then store it compressed.
-    let tmp = Snapshot {
-        path: temp_path("save")?,
+    let copy = Snapshot {
+        path: temp_path("current")?,
         temp: true,
     };
-    conn.backup(DatabaseName::Main, tmp.path(), None)
-        .with_context(|| format!("could not back up {rel}"))?;
-    let tables = marks(&conn)?;
-    let mut z = flate2::write::GzEncoder::new(private_file(&dest)?, flate2::Compression::default());
-    let mut raw = std::fs::File::open(tmp.path())?;
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = raw.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        z.write_all(&buf[..n])?;
-    }
-    z.finish()?.sync_all()?;
-    Ok(Layer::Sqlite {
-        name: name.into(),
-        path: rel.into(),
-        file,
-        tables,
-    })
+    open_ro(&live)?
+        .backup(DatabaseName::Main, copy.path(), None)
+        .with_context(|| format!("could not copy {rel}"))?;
+    Ok(Some(copy))
 }
 
 struct Column {

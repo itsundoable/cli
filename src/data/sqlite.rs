@@ -1,0 +1,424 @@
+//! SQLite (and libSQL files). The file is read inside one read transaction, so a savepoint is
+//! consistent while the app keeps writing.
+
+use super::{Col, Driver, Schema, Shape, Table, Val, local_bucket};
+use anyhow::{Context, Result};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags, params_from_iter};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub struct Sqlite {
+    path: PathBuf,
+    conn: Option<Connection>,
+}
+
+fn q(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn norm(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn to_val(v: ValueRef) -> Val {
+    match v {
+        ValueRef::Null => Val::Null,
+        ValueRef::Integer(i) => Val::Int(i),
+        ValueRef::Real(f) => Val::Real(f),
+        ValueRef::Text(t) => match std::str::from_utf8(t) {
+            Ok(s) => Val::Text(s.to_string()),
+            Err(_) => Val::Bytes(t.to_vec()),
+        },
+        ValueRef::Blob(b) => Val::Bytes(b.to_vec()),
+    }
+}
+
+fn to_sql(v: &Val) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match v {
+        Val::Null => Value::Null,
+        Val::Int(i) => Value::Integer(*i),
+        Val::Real(f) => Value::Real(*f),
+        Val::Text(s) => Value::Text(s.clone()),
+        Val::Bytes(b) => Value::Blob(b.clone()),
+    }
+}
+
+impl Sqlite {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn: None,
+        })
+    }
+
+    fn conn(&mut self) -> Result<&mut Connection> {
+        self.conn.as_mut().context("the database is not open")
+    }
+
+    fn savepoint<T>(&mut self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let c = self.conn()?;
+        c.execute_batch("SAVEPOINT undoable_row")?;
+        match f(c) {
+            Ok(v) => {
+                c.execute_batch("RELEASE undoable_row")?;
+                Ok(v)
+            }
+            Err(e) => {
+                c.execute_batch("ROLLBACK TO undoable_row; RELEASE undoable_row")?;
+                Err(e)
+            }
+        }
+    }
+
+    fn schema_of(conn: &Connection) -> Result<Schema> {
+        let mut stmt = conn.prepare(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )?;
+        let items = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut schema = Schema::default();
+        let virtuals: Vec<String> = items
+            .iter()
+            .filter(|i| i.0 == "table" && i.3.to_uppercase().starts_with("CREATE VIRTUAL"))
+            .map(|i| i.1.clone())
+            .collect();
+        for (kind, name, table, sql) in &items {
+            if kind != "table" {
+                if virtuals.contains(table) {
+                    continue;
+                }
+                schema.extra.push((kind.clone(), name.clone(), sql.clone()));
+                continue;
+            }
+            if virtuals.contains(name) {
+                continue;
+            }
+            let mut cols = vec![];
+            let mut pk: Vec<(i64, usize)> = vec![];
+            let mut info = conn.prepare(&format!("PRAGMA table_xinfo({})", q(name)))?;
+            let rows = info
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (cname, ty, notnull, pkn, hidden) in rows {
+                if hidden != 0 {
+                    continue;
+                }
+                if pkn > 0 {
+                    pk.push((pkn, cols.len()));
+                }
+                cols.push(Col {
+                    name: cname,
+                    ty,
+                    def: String::new(),
+                    not_null: notnull != 0,
+                    insert_only: false,
+                });
+            }
+            pk.sort();
+            let mut pk: Vec<usize> = pk.into_iter().map(|p| p.1).collect();
+            let rowid_table = !sql.to_uppercase().contains("WITHOUT ROWID");
+            let alias = pk.len() == 1 && cols[pk[0]].ty.eq_ignore_ascii_case("INTEGER");
+            if rowid_table && !alias {
+                // The hidden rowid is the real key. Carry it so rows keep their identity.
+                cols.insert(
+                    0,
+                    Col {
+                        name: "rowid".into(),
+                        ty: "ROWID".into(),
+                        def: String::new(),
+                        not_null: true,
+                        insert_only: false,
+                    },
+                );
+                pk = vec![0];
+            }
+            let mut fks = conn.prepare(&format!("PRAGMA foreign_key_list({})", q(name)))?;
+            let mut refs: Vec<String> = fks
+                .query_map([], |r| r.get::<_, String>(2))?
+                .collect::<Result<Vec<_>, _>>()?;
+            refs.sort();
+            refs.dedup();
+            schema.tables.push(Table {
+                name: name.clone(),
+                id: q(name),
+                cols,
+                pk,
+                refs,
+                create: vec![sql.clone()],
+                after: vec![],
+                sig: norm(sql),
+            });
+        }
+        Ok(schema)
+    }
+
+    fn select_list(t: &Table) -> String {
+        t.cols
+            .iter()
+            .map(|c| {
+                if c.ty == "ROWID" {
+                    "rowid".to_string()
+                } else {
+                    q(&c.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl Driver for Sqlite {
+    fn read(&mut self) -> Result<Schema> {
+        if !self.path.is_file() {
+            // Deleted, perhaps by the agent. An empty database, so going back can recreate it.
+            self.conn = None;
+            return Ok(Schema::default());
+        }
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("could not open {}", self.path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch("BEGIN")?;
+        let schema = Self::schema_of(&conn)?;
+        self.conn = Some(conn);
+        Ok(schema)
+    }
+
+    fn buckets(&mut self, _t: &Table) -> Result<Option<Vec<(u16, String)>>> {
+        // The file is local: reading it is as cheap as fingerprinting it.
+        Ok(None)
+    }
+
+    fn scan(
+        &mut self,
+        t: &Table,
+        _only: Option<&[u16]>,
+        f: &mut dyn FnMut(u16, Vec<Val>) -> Result<()>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!("SELECT {} FROM {}", Self::select_list(t), t.id))?;
+        let n = t.cols.len();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let row: Vec<Val> = (0..n).map(|i| to_val(r.get_ref_unwrap(i))).collect();
+            let pk: Vec<Val> = t.pk.iter().map(|&i| row[i].clone()).collect();
+            let b = if t.pk.is_empty() {
+                0
+            } else {
+                local_bucket(&pk)
+            };
+            f(b, row)?;
+        }
+        Ok(())
+    }
+
+    fn done_reading(&mut self) -> Result<()> {
+        if let Some(c) = self.conn.take() {
+            let _ = c.execute_batch("COMMIT");
+        }
+        Ok(())
+    }
+
+    fn reshape(
+        &mut self,
+        target: &Schema,
+        current: &Schema,
+        _notes: &mut Vec<String>,
+    ) -> Result<HashMap<String, Shape>> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(&self.path)
+            .with_context(|| format!("could not open {}", self.path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE")?;
+        self.conn = Some(conn);
+        let conn = self.conn()?;
+        // Views and triggers come off while rows are written, and go back as they were.
+        let live = Self::schema_of(conn)?;
+        for (kind, name, _) in &live.extra {
+            if kind == "view" || kind == "trigger" {
+                conn.execute_batch(&format!(
+                    "DROP {} IF EXISTS {}",
+                    kind.to_uppercase(),
+                    q(name)
+                ))?;
+            }
+        }
+        let mut shapes = HashMap::new();
+        for t in &live.tables {
+            if !target.tables.iter().any(|x| x.name == t.name) {
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", t.id))?;
+            }
+        }
+        for t in &target.tables {
+            let now = live.tables.iter().find(|x| x.name == t.name);
+            let was = current.tables.iter().find(|x| x.name == t.name);
+            let shape = match now {
+                Some(n) if n.sig == t.sig && was.is_some() => Shape::Same,
+                Some(_) => {
+                    conn.execute_batch(&format!("DROP TABLE {}", t.id))?;
+                    Shape::Empty
+                }
+                None => Shape::Empty,
+            };
+            if shape == Shape::Empty {
+                for s in &t.create {
+                    conn.execute_batch(s)
+                        .with_context(|| format!("could not create table {}", t.name))?;
+                }
+            }
+            shapes.insert(t.name.clone(), shape);
+        }
+        Ok(shapes)
+    }
+
+    fn insert(&mut self, t: &Table, cols: &[usize], rows: &[Vec<Val>]) -> Result<()> {
+        let names: Vec<String> = cols
+            .iter()
+            .map(|&i| {
+                if t.cols[i].ty == "ROWID" {
+                    "rowid".into()
+                } else {
+                    q(&t.cols[i].name)
+                }
+            })
+            .collect();
+        let one = format!("({})", vec!["?"; cols.len()].join(", "));
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES {}",
+            t.id,
+            names.join(", "),
+            vec![one; rows.len()].join(", ")
+        );
+        let params: Vec<rusqlite::types::Value> = rows.iter().flatten().map(to_sql).collect();
+        self.savepoint(|c| {
+            c.execute(&sql, params_from_iter(params))?;
+            Ok(())
+        })
+    }
+
+    fn update(&mut self, t: &Table, row: &[Val]) -> Result<()> {
+        let set: Vec<usize> = (0..t.cols.len()).filter(|i| !t.pk.contains(i)).collect();
+        if set.is_empty() {
+            return Ok(());
+        }
+        let name = |i: usize| {
+            if t.cols[i].ty == "ROWID" {
+                "rowid".into()
+            } else {
+                q(&t.cols[i].name)
+            }
+        };
+        let sql = format!(
+            "UPDATE {} SET {} WHERE {}",
+            t.id,
+            set.iter()
+                .map(|&i| format!("{} = ?", name(i)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            t.pk.iter()
+                .map(|&i| format!("{} = ?", name(i)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        );
+        let params: Vec<rusqlite::types::Value> = set
+            .iter()
+            .chain(t.pk.iter())
+            .map(|&i| to_sql(&row[i]))
+            .collect();
+        self.savepoint(|c| {
+            c.execute(&sql, params_from_iter(params))?;
+            Ok(())
+        })
+    }
+
+    fn delete(&mut self, t: &Table, keys: &[Vec<Val>]) -> Result<()> {
+        let name = |i: usize| {
+            if t.cols[i].ty == "ROWID" {
+                "rowid".into()
+            } else {
+                q(&t.cols[i].name)
+            }
+        };
+        let cols: Vec<String> = t.pk.iter().map(|&i| name(i)).collect();
+        let one = format!("({})", vec!["?"; cols.len()].join(", "));
+        let sql = format!(
+            "DELETE FROM {} WHERE ({}) IN (VALUES {})",
+            t.id,
+            cols.join(", "),
+            vec![one; keys.len()].join(", ")
+        );
+        let params: Vec<rusqlite::types::Value> = keys.iter().flatten().map(to_sql).collect();
+        self.savepoint(|c| {
+            c.execute(&sql, params_from_iter(params))?;
+            Ok(())
+        })
+    }
+
+    fn clear(&mut self, t: &Table) -> Result<()> {
+        self.conn()?
+            .execute_batch(&format!("DELETE FROM {}", t.id))?;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        target: &Schema,
+        _shapes: &HashMap<String, Shape>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let conn = self.conn()?;
+        let live = Self::schema_of(conn)?;
+        for (kind, name, sql) in &live.extra {
+            if kind == "index"
+                && !target
+                    .extra
+                    .iter()
+                    .any(|e| &e.1 == name && norm(&e.2) == norm(sql))
+            {
+                conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", q(name)))?;
+            }
+        }
+        let live = Self::schema_of(conn)?;
+        for kind in ["index", "view", "trigger"] {
+            for (k, name, sql) in &target.extra {
+                if k != kind || live.extra.iter().any(|e| &e.1 == name) {
+                    continue;
+                }
+                if let Err(e) = conn.execute_batch(sql) {
+                    notes.push(format!("{kind} {name} could not come back: {e}"));
+                }
+            }
+        }
+        conn.execute_batch("COMMIT")?;
+        self.conn = None;
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        if let Some(c) = self.conn.take() {
+            let _ = c.execute_batch("ROLLBACK");
+        }
+    }
+}

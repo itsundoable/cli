@@ -2,7 +2,8 @@
 //!
 //! Code: the saved commit and every file in it are still in git. Env: each stored copy is there
 //! with the same keys. SQLite: the stored database passes `integrity_check` and has the row counts
-//! recorded at save time. Postgres: `pg_restore` can read the whole dump. Offsite: the copy
+//! recorded at save time. Postgres: `pg_restore` can read the whole dump. Databases stored as
+//! state trees: every block is there, matches its hash, and the rows add up. Offsite: the copy
 //! downloads, decrypts and holds this savepoint.
 
 use crate::store::{self, Layer, Project, Savepoint};
@@ -74,6 +75,11 @@ fn check(project: &Project, sp: &Savepoint) -> Vec<(String, Result<String>)> {
                     "{} tables, {rows} rows, integrity ok",
                     tables.len()
                 ))
+            })(),
+            Layer::Data { schema, tables, .. } => (|| {
+                let objs = crate::objects::Objects::open(project)?;
+                let (n, rows) = crate::data::verify(&objs, schema, tables)?;
+                Ok(format!("{n} tables, {rows} rows, every block intact"))
             })(),
             Layer::Postgres { file, bytes, .. } => (|| {
                 let path = dir.join(file);

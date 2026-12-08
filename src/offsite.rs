@@ -22,6 +22,8 @@ const MAGIC: &[u8] = b"UNDOENC2";
 /// A backup never unpacks to more than this, whatever its header claims.
 const MAX_PLAIN: u64 = 4 << 30;
 const BUNDLE: &str = "_code.bundle";
+/// Blocks of databases stored as state trees, kept compressed as they are on disk.
+const OBJECTS: &str = "_objects/";
 /// Largest offsite copy accepted.
 const MAX_BYTES: usize = 95 * 1024 * 1024;
 
@@ -234,6 +236,11 @@ fn git(project: &Project) -> Command {
 
 /// The savepoint, packed and encrypted, ready to upload.
 pub fn seal_savepoint(project: &Project, id: &str) -> Result<Vec<u8>> {
+    encrypt(&key()?, id, &pack(&entries_of(project, id)?))
+}
+
+/// Every file a savepoint needs to be put back on another machine.
+fn entries_of(project: &Project, id: &str) -> Result<Vec<(String, Vec<u8>)>> {
     let sp = store::load(project, id)?;
     let mut entries = vec![];
     files(
@@ -241,6 +248,17 @@ pub fn seal_savepoint(project: &Project, id: &str) -> Result<Vec<u8>> {
         &project.savepoint_dir(id),
         &mut entries,
     )?;
+    let mut needed = std::collections::HashSet::new();
+    for l in &sp.layers {
+        if let Layer::Data { schema, tables, .. } = l {
+            let objs = crate::objects::Objects::open(project)?;
+            for h in crate::data::objects_of(&objs, schema, tables)? {
+                if needed.insert(h.clone()) {
+                    entries.push((format!("{OBJECTS}{h}"), objs.get_raw(&h)?));
+                }
+            }
+        }
+    }
     if sp.layers.iter().any(|l| matches!(l, Layer::Code { .. })) {
         let tmp = project.data_dir().join(format!(".{id}.bundle"));
         // Only what the remotes do not have already. Without remotes, the whole history.
@@ -254,7 +272,7 @@ pub fn seal_savepoint(project: &Project, id: &str) -> Result<Vec<u8>> {
         }
         let _ = fs::remove_file(&tmp);
     }
-    encrypt(&key()?, id, &pack(&entries))
+    Ok(entries)
 }
 
 fn marker(project: &Project, id: &str) -> PathBuf {
@@ -434,6 +452,10 @@ fn install(project: &Project, id: &str, plain: &[u8]) -> Result<()> {
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial)?;
     for (path, bytes) in &entries {
+        if let Some(h) = path.strip_prefix(OBJECTS) {
+            crate::objects::Objects::open(project)?.put_raw(h, bytes)?;
+            continue;
+        }
         if path == BUNDLE {
             let tmp = project.data_dir().join(format!(".{id}.bundle"));
             fs::write(&tmp, bytes)?;
@@ -548,6 +570,41 @@ mod tests {
         assert!(unpack(&pack(&[("../x".into(), vec![])])).is_err());
         assert!(unpack(&pack(&[("a\\..\\x".into(), vec![])])).is_err());
         assert!(unpack(&pack(&[("C:/x".into(), vec![])])).is_err());
+    }
+
+    #[test]
+    fn database_blocks_travel_with_the_copy() {
+        use crate::config::{Config, DatabaseConfig, DatabaseKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let db = rusqlite::Connection::open(root.join("app.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('a'), ('b');",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.code.enabled = false;
+        config.database.push(DatabaseConfig {
+            name: "app".into(),
+            kind: DatabaseKind::Sqlite,
+            path: Some("app.db".into()),
+            url: None,
+        });
+        let project = Project { root, config };
+        let (sp, _) = crate::ops::save(&project, "x", false).unwrap();
+        let entries = entries_of(&project, &sp.id).unwrap();
+        assert!(entries.iter().any(|(p, _)| p.starts_with(OBJECTS)));
+
+        // A new machine: nothing of .undoable is there.
+        std::fs::remove_dir_all(project.data_dir()).unwrap();
+        install(&project, &sp.id, &pack(&entries)).unwrap();
+        db.execute_batch("DELETE FROM t").unwrap();
+        let back = store::load(&project, &sp.id).unwrap();
+        crate::ops::go_to(&project, &back, false).unwrap();
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
     }
 
     #[test]
