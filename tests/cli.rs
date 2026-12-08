@@ -1111,7 +1111,11 @@ fn custom_sources_save_go_back_and_need_approval() {
     let added = text(&replies[2]);
     assert!(added.contains("Test export: 1 file"), "{added}");
     let toml = std::fs::read_to_string(d.join("undoable.toml")).unwrap();
-    assert_eq!(toml.lines().filter(|l| *l == "[[custom]]").count(), 1, "{toml}");
+    assert_eq!(
+        toml.lines().filter(|l| *l == "[[custom]]").count(),
+        1,
+        "{toml}"
+    );
     assert!(!toml.contains("tok_9f8e7d6c5b"));
 
     // Saved with the rest, and back after the "agent" wipes it.
