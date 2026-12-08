@@ -17,6 +17,15 @@ pub struct Config {
     pub database: Vec<DatabaseConfig>,
     #[serde(default)]
     pub cloud: CloudConfig,
+    #[serde(default)]
+    pub files: FilesConfig,
+}
+
+/// Folders and files git ignores but the app needs, such as uploads. Relative to the root.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FilesConfig {
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 /// Syncing savepoint details to the Undoable dashboard after `undo login`.
@@ -102,6 +111,9 @@ impl Config {
                 _ => {}
             }
         }
+        for p in &config.files.paths {
+            crate::files::clean(p)?;
+        }
         Ok(config)
     }
 
@@ -115,6 +127,9 @@ impl Config {
         s += "[env]\n# Env files are copied as they are. Undoable never prints their values.\n";
         let files: Vec<String> = self.env.files.iter().map(|f| format!("{f:?}")).collect();
         s += &format!("files = [{}]\n", files.join(", "));
+        s += "\n[files]\n# Folders and files git ignores but your app needs, like uploads. Big files only store what changed.\n";
+        let paths: Vec<String> = self.files.paths.iter().map(|f| format!("{f:?}")).collect();
+        s += &format!("paths = [{}]\n", paths.join(", "));
         for db in &self.database {
             s += "\n[[database]]\n";
             s += &format!(

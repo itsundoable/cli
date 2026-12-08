@@ -556,3 +556,133 @@ fn mysql_goes_back_and_keeps_new_rows() {
     sql("INSERT INTO orders (user_id, total) VALUES (1, 5)");
     ok(d, &["verify"]);
 }
+
+/// The small app plus an ignored uploads folder: nested folders, a binary file, an empty folder.
+fn app_with_uploads() -> tempfile::TempDir {
+    let tmp = app();
+    let d = tmp.path();
+    std::fs::write(d.join(".gitignore"), ".env\ndata/\nuploads/\n").unwrap();
+    std::fs::create_dir_all(d.join("uploads/avatars/2024")).unwrap();
+    std::fs::create_dir_all(d.join("uploads/empty")).unwrap();
+    std::fs::write(d.join("uploads/avatars/2024/me.png"), png()).unwrap();
+    std::fs::write(d.join("uploads/notes.txt"), "hello\n").unwrap();
+    tmp
+}
+
+fn png() -> Vec<u8> {
+    let mut x: u32 = 7;
+    let mut out = b"\x89PNG\r\n\x1a\n\0\0\xff".to_vec();
+    out.extend((0..300_000).map(|_| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 16) as u8
+    }));
+    out
+}
+
+#[test]
+fn init_finds_ignored_upload_folders() {
+    let tmp = app_with_uploads();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join("node_modules/x")).unwrap();
+    let out = ok(d, &["init"]);
+    assert!(out.contains("files     uploads"), "{out}");
+    let toml = std::fs::read_to_string(d.join("undoable.toml")).unwrap();
+    assert!(toml.contains("paths = [\"uploads\"]"), "{toml}");
+    assert!(ok(d, &["log"]).contains("files"));
+}
+
+#[test]
+fn deleted_uploads_come_back_and_new_ones_go_until_undone() {
+    let tmp = app_with_uploads();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            d.join("uploads/notes.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("avatars/2024/me.png", d.join("uploads/latest.png")).unwrap();
+    }
+    ok(d, &["save", "before cleanup"]);
+
+    // The agent wipes the folder, then a user uploads something new.
+    std::fs::remove_dir_all(d.join("uploads")).unwrap();
+    std::fs::create_dir_all(d.join("uploads/new")).unwrap();
+    std::fs::write(d.join("uploads/new/after.jpg"), b"\xff\xd8 new").unwrap();
+
+    let diff = ok(d, &["diff"]);
+    assert!(
+        diff.contains("deleted uploads/avatars/2024/me.png")
+            && diff.contains("added   uploads/new/after.jpg"),
+        "{diff}"
+    );
+    assert!(
+        !diff.contains("src/"),
+        "the code layer must not see uploads: {diff}"
+    );
+
+    let out = ok(d, &["to", "last"]);
+    assert!(out.contains("files"), "{out}");
+    assert_eq!(
+        std::fs::read(d.join("uploads/avatars/2024/me.png")).unwrap(),
+        png()
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("uploads/notes.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(d.join("uploads/empty").is_dir());
+    assert!(
+        !d.join("uploads/new").exists(),
+        "uploads made since are removed"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("uploads/notes.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let link = std::fs::read_link(d.join("uploads/latest.png")).unwrap();
+        assert_eq!(link, std::path::Path::new("avatars/2024/me.png"));
+    }
+
+    // Undoing the undo brings the new upload back and the old ones go again.
+    let safety = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Changed your mind? undo to "))
+        .unwrap()
+        .to_string();
+    ok(d, &["to", &safety]);
+    assert_eq!(
+        std::fs::read(d.join("uploads/new/after.jpg")).unwrap(),
+        b"\xff\xd8 new"
+    );
+    assert!(!d.join("uploads/avatars").exists());
+
+    let out = ok(d, &["verify", "--all"]);
+    assert!(
+        out.contains("every chunk intact") && !out.contains("FAILED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn files_paths_outside_the_project_are_refused() {
+    let tmp = app_with_uploads();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let toml = std::fs::read_to_string(d.join("undoable.toml")).unwrap();
+    std::fs::write(
+        d.join("undoable.toml"),
+        toml.replace("paths = [\"uploads\"]", "paths = [\"../elsewhere\"]"),
+    )
+    .unwrap();
+    let out = undo(d, &["save"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inside the project"));
+}

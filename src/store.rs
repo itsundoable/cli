@@ -97,6 +97,13 @@ pub enum Layer {
         schema: String,
         tables: Vec<crate::data::TableState>,
     },
+    /// Files git ignores (uploads, data folders), stored as a state tree in `.undoable/objects`.
+    Files {
+        paths: Vec<String>,
+        root: String,
+        files: u64,
+        bytes: u64,
+    },
 }
 
 impl Layer {
@@ -107,6 +114,7 @@ impl Layer {
             Layer::Sqlite { name, .. }
             | Layer::Postgres { name, .. }
             | Layer::Data { name, .. } => format!("db:{name}"),
+            Layer::Files { .. } => "files".into(),
         }
     }
 }
