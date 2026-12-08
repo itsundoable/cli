@@ -71,6 +71,10 @@ enum Command {
         /// Restore the database exactly, dropping rows created after the savepoint
         #[arg(long)]
         exact: bool,
+        /// Put back only these layers: code, env, db, files, infra, dns, custom, or one by name
+        /// like db:main or dns:example.com. Repeat or separate with commas
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
     },
     /// Save first, then run a command
     Run {
@@ -189,8 +193,12 @@ fn run(command: Command) -> Result<i32> {
             );
             Ok(0)
         }
-        Command::To { savepoint, exact } => {
-            go_back(&Project::find()?, &savepoint, exact, &mut |line| {
+        Command::To {
+            savepoint,
+            exact,
+            only,
+        } => {
+            go_back(&Project::find()?, &savepoint, exact, &only, &mut |line| {
                 println!("{line}")
             })?;
             Ok(0)
@@ -310,9 +318,10 @@ fn go_back(
     project: &Project,
     wanted: &str,
     exact: bool,
+    only: &[String],
     say: &mut dyn FnMut(String),
 ) -> Result<ops::Restored> {
-    let target = match store::resolve(project, wanted) {
+    let mut target = match store::resolve(project, wanted) {
         Ok(t) => t,
         // Not on this machine: maybe it is offsite.
         Err(e) if wanted != "last" && cloud::load().is_some() => {
@@ -327,6 +336,20 @@ fn go_back(
         }
         Err(e) => return Err(e),
     };
+    if !only.is_empty() {
+        let all: Vec<String> = target.layers.iter().map(|l| l.label()).collect();
+        target
+            .layers
+            .retain(|l| only.iter().any(|w| l.picked_by(w)));
+        if target.layers.is_empty() {
+            anyhow::bail!(
+                "{} has no layer matching {}. It has: {}",
+                target.id,
+                only.join(", "),
+                all.join(", ")
+            );
+        }
+    }
     say(format!(
         "{} going back to {} {}",
         ui::warn("◀◀"),
@@ -338,6 +361,9 @@ fn go_back(
     cloud::report_undo(project, &target.id, &r.safety.id, exact);
     for (layer, msg) in &r.lines {
         say(format!("{} {:<9} {msg}", ui::ok("✓"), layer));
+    }
+    if !only.is_empty() {
+        say(ui::dim("  Every other layer was left as it is."));
     }
     for note in &r.notes {
         say(format!("{} {note}", ui::warn("!")));

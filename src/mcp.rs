@@ -59,7 +59,8 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "savepoint": { "type": "string", "description": "\"last\" for the newest savepoint, or an id from undo_list" },
-                    "exact": { "type": "boolean", "description": "Also drop database rows created after the savepoint. Only when the user asks for it." }
+                    "exact": { "type": "boolean", "description": "Also drop database rows created after the savepoint. Only when the user asks for it." },
+                    "only": { "type": "array", "items": { "type": "string" }, "description": "Put back only these layers, like [\"dns\"] or [\"db:main\"]: code, env, db, files, infra, dns, custom. Leave out to put back everything. Use it when the user names one part (\"just the DNS\")." }
                 },
                 "required": ["savepoint"]
             },
@@ -190,6 +191,15 @@ fn call(name: &str, args: &Value) -> Option<Result<String>> {
         "undo_to" => go_to(
             text_arg(args, "savepoint").unwrap_or("last"),
             args.get("exact").and_then(Value::as_bool).unwrap_or(false),
+            &args
+                .get("only")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
         ),
         "undo_status" => crate::status_text(),
         "undo_add_source" => add_source(args),
@@ -267,10 +277,10 @@ fn list(limit: u64) -> Result<String> {
     Ok(out)
 }
 
-fn go_to(wanted: &str, exact: bool) -> Result<String> {
+fn go_to(wanted: &str, exact: bool, only: &[String]) -> Result<String> {
     let project = Project::find()?;
     let mut lines = vec![];
-    let r = crate::go_back(&project, wanted, exact, &mut |l| lines.push(l))?;
+    let r = crate::go_back(&project, wanted, exact, only, &mut |l| lines.push(l))?;
     lines.push(format!(
         "Tell the user in plain words what came back. To undo this, call undo_to with savepoint \"{}\".",
         r.safety.id

@@ -131,6 +131,19 @@ pub enum Layer {
 }
 
 impl Layer {
+    /// `undo to --only`: `db` picks every database, `db:main` only that one.
+    pub fn picked_by(&self, wanted: &str) -> bool {
+        let w = wanted.trim().to_lowercase();
+        let w = match w.as_str() {
+            "database" | "databases" => "db".to_string(),
+            ".env" | "envs" => "env".to_string(),
+            "file" => "files".to_string(),
+            _ => w,
+        };
+        let label = self.label().to_lowercase();
+        label == w || label.split(':').next() == Some(w.as_str())
+    }
+
     pub fn label(&self) -> String {
         match self {
             Layer::Code { .. } => "code".into(),

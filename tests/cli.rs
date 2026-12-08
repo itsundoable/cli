@@ -1177,3 +1177,29 @@ fn scan_lists_data_that_is_not_protected() {
     assert!(!out.contains("next"), "{out}");
     assert!(ok(d, &["status"]).contains("Not protected yet"));
 }
+
+#[test]
+fn only_puts_back_the_layers_asked_for() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    ok(d, &["save", "before"]);
+    break_it(d);
+    let out = ok(d, &["to", "last", "--only", "env"]);
+    assert!(out.contains("left as it is"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(d.join(".env")).unwrap(),
+        "STRIPE_KEY=sk_old\n"
+    );
+    // Code and database stay as the agent left them.
+    assert_eq!(
+        std::fs::read_to_string(d.join("src/app.py")).unwrap(),
+        "print('broken')\n"
+    );
+    assert_eq!(columns(d), ["id", "email"]);
+
+    let none = undo(d, &["to", "last", "--only", "dns"]);
+    assert!(!none.status.success());
+    let err = String::from_utf8_lossy(&none.stderr);
+    assert!(err.contains("no layer matching dns"), "{err}");
+}

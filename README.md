@@ -100,6 +100,7 @@ undo save "add discounts"   # save by hand
 undo log                    # list savepoints
 undo diff                   # what changed since the last one
 undo to <id>                # go back to any savepoint
+undo to <id> --only dns     # put back one layer, leave the rest
 undo run <command>          # save, then run
 undo status                 # what is protected here
 undo scan                   # what is not protected yet
