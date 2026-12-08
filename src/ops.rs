@@ -65,6 +65,8 @@ fn kind_name(k: DatabaseKind) -> &'static str {
         DatabaseKind::Sqlite => "sqlite",
         DatabaseKind::Postgres => "postgres",
         DatabaseKind::Mysql => "mysql",
+        DatabaseKind::Redis => "redis",
+        DatabaseKind::Mongodb => "mongodb",
     }
 }
 
@@ -239,7 +241,14 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     format!(
                         "{} {} back",
                         r.back,
-                        if r.back == 1 { "row" } else { "rows" }
+                        match (db.kind, r.back == 1) {
+                            (DatabaseKind::Redis, true) => "key",
+                            (DatabaseKind::Redis, false) => "keys",
+                            (DatabaseKind::Mongodb, true) => "document",
+                            (DatabaseKind::Mongodb, false) => "documents",
+                            (_, true) => "row",
+                            (_, false) => "rows",
+                        }
                     )
                 };
                 if keep_new && r.kept > 0 {

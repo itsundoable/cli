@@ -6,8 +6,13 @@
 //! buckets whose fingerprint moved. Going back compares the savepoint's tree with the present one
 //! and applies only the difference: changed and deleted rows come back, rows created since stay.
 
+mod bson;
+mod dns;
+pub mod mongo;
 pub mod mysql;
+mod net;
 pub mod pg;
+pub mod redis;
 pub mod sqlite;
 
 use crate::config::{DatabaseConfig, DatabaseKind};
@@ -210,6 +215,8 @@ pub fn connect(project: &Project, db: &DatabaseConfig) -> Result<Box<dyn Driver>
         )?),
         DatabaseKind::Postgres => Box::new(pg::Pg::connect(&resolve_url(project, db)?)?),
         DatabaseKind::Mysql => Box::new(mysql::Mysql::connect(&resolve_url(project, db)?)?),
+        DatabaseKind::Redis => Box::new(redis::Redis::connect(&resolve_url(project, db)?)?),
+        DatabaseKind::Mongodb => Box::new(mongo::Mongo::connect(&resolve_url(project, db)?)?),
     })
 }
 

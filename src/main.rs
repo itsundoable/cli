@@ -516,6 +516,18 @@ fn status() -> Result<()> {
                     .filter(|u| u.starts_with("env:"))
                     .unwrap_or("(url in config)")
             ),
+            config::DatabaseKind::Redis | config::DatabaseKind::Mongodb => format!(
+                "{} {}",
+                if db.kind == config::DatabaseKind::Redis {
+                    "redis"
+                } else {
+                    "mongodb"
+                },
+                db.url
+                    .as_deref()
+                    .filter(|u| u.starts_with("env:"))
+                    .unwrap_or("(url in config)")
+            ),
         };
         println!("  db {:<6} {what}", db.name);
     }

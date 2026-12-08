@@ -556,3 +556,156 @@ fn mysql_goes_back_and_keeps_new_rows() {
     sql("INSERT INTO orders (user_id, total) VALUES (1, 5)");
     ok(d, &["verify"]);
 }
+
+fn safety_of(out: &str) -> String {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("Changed your mind? undo to "))
+        .unwrap()
+        .to_string()
+}
+
+/// Needs a disposable Redis database and redis-cli: UNDOABLE_TEST_REDIS=redis://:pass@host:port/db
+/// (the database is emptied).
+#[test]
+fn redis_goes_back_and_keeps_new_keys() {
+    let Ok(url) = std::env::var("UNDOABLE_TEST_REDIS") else {
+        return;
+    };
+    let cli = |args: &[&str]| -> String {
+        let out = Command::new("redis-cli")
+            .args(["-u", &url, "--no-auth-warning"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    cli(&["FLUSHDB"]);
+    cli(&["SET", "a", "1"]);
+    cli(&["HSET", "user:1", "email", "a@x", "plan", "pro"]);
+    cli(&["RPUSH", "queue", "j1", "j2"]);
+    cli(&["SADD", "tags", "x", "y"]);
+    cli(&["SET", "session", "s1", "EX", "1000"]);
+    cli(&["SET", "old", "gone soon"]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("REDIS_URL={url}\n")).unwrap();
+    let out = ok(d, &["init"]);
+    assert!(out.contains("redis from REDIS_URL"), "{out}");
+    cli(&["DEL", "old"]);
+    let out = ok(d, &["save", "before cleanup"]);
+    let id = out.split_whitespace().nth(1).unwrap().to_string();
+
+    // The agent empties the cache, a user signs up after it, and an old key comes back.
+    cli(&["FLUSHDB"]);
+    cli(&["SET", "a", "999"]);
+    cli(&["HSET", "user:2", "email", "b@x"]);
+    cli(&["SET", "old", "back"]);
+
+    let out = ok(d, &["to", &id]);
+    assert!(out.contains("1 new kept"), "{out}");
+    assert_eq!(cli(&["GET", "a"]), "1");
+    assert_eq!(cli(&["HGET", "user:1", "plan"]), "pro");
+    assert_eq!(cli(&["LRANGE", "queue", "0", "-1"]), "j1\nj2");
+    assert_eq!(cli(&["SCARD", "tags"]), "2");
+    let ttl: i64 = cli(&["TTL", "session"]).parse().unwrap();
+    assert!((900..=1000).contains(&ttl), "{ttl}");
+    assert_eq!(cli(&["HGET", "user:2", "email"]), "b@x");
+    assert_eq!(cli(&["EXISTS", "old"]), "0");
+
+    // Changed my mind: back to the broken state.
+    let out = ok(d, &["to", &safety_of(&out)]);
+    assert!(out.contains("keys back"), "{out}");
+    assert_eq!(cli(&["GET", "a"]), "999");
+    assert_eq!(cli(&["EXISTS", "user:1"]), "0");
+    assert_eq!(cli(&["GET", "old"]), "back");
+
+    let out = ok(d, &["to", &id, "--exact"]);
+    assert!(!out.contains("new kept"), "{out}");
+    assert_eq!(cli(&["DBSIZE"]), "5");
+    assert_eq!(cli(&["EXISTS", "user:2"]), "0");
+    ok(d, &["verify"]);
+    cli(&["FLUSHDB"]);
+}
+
+/// Needs a disposable MongoDB and mongosh: UNDOABLE_TEST_MONGO=mongodb://user:pass@host:port/
+/// (a database is created and dropped).
+#[test]
+fn mongodb_goes_back_and_keeps_new_documents() {
+    let Ok(base) = std::env::var("UNDOABLE_TEST_MONGO") else {
+        return;
+    };
+    let url = format!(
+        "{base}undoable_test_{}?authSource=admin",
+        std::process::id()
+    );
+    let js = |code: &str| -> String {
+        let out = Command::new("mongosh")
+            .args(["--quiet", &url, "--eval", code])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    js("db.dropDatabase();
+        db.createCollection('users', {validator: {email: {$type: 'string'}}});
+        db.users.createIndex({email: 1}, {unique: true});
+        db.users.insertMany([
+            {_id: 1, email: 'a@x', joined: new Date(0), score: NumberDecimal('1.5')},
+            {_id: 2, email: 'b@x', tags: ['x', {deep: true}]},
+            {_id: 'old', email: 'old@x'}]);
+        db.orders.insertMany([{user: 1, total: 10}, {user: 2, total: 20}]);
+        db.orders.createIndex({user: 1, total: -1}, {name: 'by_user'});");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("MONGODB_URI={url}\n")).unwrap();
+    let out = ok(d, &["init"]);
+    assert!(out.contains("mongodb from MONGODB_URI"), "{out}");
+    js("db.users.deleteOne({_id: 'old'})");
+    let out = ok(d, &["save", "before cleanup"]);
+    let id = out.split_whitespace().nth(1).unwrap().to_string();
+    let users = || js("db.users.find().sort({email: 1}).toArray().map(u => u.email).join(',')");
+    let before = js("EJSON.stringify(db.users.find().sort({_id: 1}).toArray())");
+
+    // The agent drops a collection and edits users. A new user signs up, an old one is back.
+    js("db.orders.drop();
+        db.users.deleteOne({_id: 1});
+        db.users.updateOne({_id: 2}, {$set: {email: 'B@x'}, $unset: {tags: 1}});
+        db.users.insertOne({_id: 3, email: 'c@x'});
+        db.users.insertOne({_id: 'old', email: 'old@x'});");
+
+    let out = ok(d, &["to", &id]);
+    assert!(out.contains("1 new kept"), "{out}");
+    assert_eq!(users(), "a@x,b@x,c@x");
+    assert_eq!(
+        js("EJSON.stringify(db.users.find({_id: {$ne: 3}}).sort({_id: 1}).toArray())"),
+        before
+    );
+    assert_eq!(js("db.orders.countDocuments()"), "2");
+    assert_eq!(
+        js("db.orders.getIndexes().map(i => i.name).sort().join(',')"),
+        "_id_,by_user"
+    );
+
+    // Changed my mind: back to the broken state.
+    let out = ok(d, &["to", &safety_of(&out)]);
+    assert!(out.contains("documents back"), "{out}");
+    assert_eq!(users(), "B@x,c@x,old@x");
+
+    let out = ok(d, &["to", &id, "--exact"]);
+    assert!(!out.contains("new kept"), "{out}");
+    assert_eq!(users(), "a@x,b@x");
+    // The unique index is still there.
+    assert_eq!(
+        js("try { db.users.insertOne({email: 'a@x'}); 'no' } catch (e) { e.code }"),
+        "11000"
+    );
+    ok(d, &["verify"]);
+    js("db.dropDatabase()");
+}
