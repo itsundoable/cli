@@ -147,6 +147,7 @@ pub fn run(force: bool) -> Result<()> {
             ..Default::default()
         },
         database,
+        infra: crate::infra::detect(&root),
     };
     std::fs::write(root.join(CONFIG_FILE), config.render())?;
     crate::store::private_dir(&root.join(DATA_DIR))?;
@@ -187,6 +188,20 @@ pub fn run(force: bool) -> Result<()> {
             DatabaseKind::Mysql => "mysql from DATABASE_URL".into(),
         };
         println!("  {} db {:<6} {what}", mark(true), db.name);
+    }
+    for i in &config.infra {
+        println!("  {} infra     {} {}", mark(true), i.tool.bin(), i.dir);
+    }
+    let volumes = crate::infra::compose_volumes(&root);
+    if !volumes.is_empty() {
+        println!(
+            "  {} volumes   {}",
+            mark(false),
+            ui::dim(&format!(
+                "docker compose volumes ({}) are not saved yet",
+                volumes.join(", ")
+            ))
+        );
     }
     println!();
     crate::hooks::install(&root)?;

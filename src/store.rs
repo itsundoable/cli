@@ -97,6 +97,16 @@ pub enum Layer {
         schema: String,
         tables: Vec<crate::data::TableState>,
     },
+    /// Infrastructure as code state (Terraform, OpenTofu, Pulumi), stored in `.undoable/objects`.
+    Infra {
+        tool: String,
+        dir: String,
+        /// The state as the tool reported it, or None when there was none yet.
+        state: Option<String>,
+        /// `.terraform.lock.hcl`.
+        lock: Option<String>,
+        resources: Vec<crate::infra::Resource>,
+    },
 }
 
 impl Layer {
@@ -107,6 +117,9 @@ impl Layer {
             Layer::Sqlite { name, .. }
             | Layer::Postgres { name, .. }
             | Layer::Data { name, .. } => format!("db:{name}"),
+            Layer::Infra { tool, dir, .. } => {
+                format!("infra:{}", if dir == "." { tool } else { dir })
+            }
         }
     }
 }

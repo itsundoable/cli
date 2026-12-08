@@ -229,6 +229,13 @@ fn summary(sp: &Savepoint) -> serde_json::Value {
     let mut v = serde_json::to_value(sp).unwrap_or_default();
     if let Some(layers) = v.get_mut("layers").and_then(|l| l.as_array_mut()) {
         for l in layers {
+            if l.get("layer").and_then(|x| x.as_str()) == Some("infra")
+                && let Some(o) = l.as_object_mut()
+            {
+                o.remove("state");
+                o.remove("lock");
+                continue;
+            }
             if l.get("layer").and_then(|x| x.as_str()) != Some("data") {
                 continue;
             }

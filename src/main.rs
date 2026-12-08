@@ -7,6 +7,7 @@ mod data;
 mod envfiles;
 mod guard;
 mod hooks;
+mod infra;
 mod init;
 mod objects;
 mod offsite;
@@ -128,6 +129,13 @@ enum Command {
         agent: String,
         #[arg(long)]
         session_start: bool,
+    },
+    /// Put a savepoint's Terraform or Pulumi state back, after you type yes
+    Infra {
+        #[arg(value_parser = ["restore"])]
+        action: String,
+        /// A savepoint id, a short prefix of one, or `last`
+        savepoint: String,
     },
 }
 
@@ -289,6 +297,11 @@ fn run(command: Command) -> Result<i32> {
             agent,
             session_start,
         } => guard::run(&agent, session_start),
+        Command::Infra { savepoint, .. } => {
+            let project = Project::find()?;
+            let target = store::resolve(&project, &savepoint)?;
+            infra::restore_cmd(&project, &target).map(|_| 0)
+        }
     }
 }
 
@@ -465,6 +478,14 @@ fn diff(wanted: &str) -> Result<()> {
                     }
                 }
             }
+            Layer::Infra { .. } => {
+                let objs = objects::Objects::open(&project)?;
+                if let Some((label, changes)) = infra::diff(&project, &objs, layer)? {
+                    any = true;
+                    println!("\n{} {label}", ui::bold("infra"));
+                    infra::print_changes(&changes);
+                }
+            }
             Layer::Postgres { name, .. } => {
                 any = true;
                 println!(
@@ -518,6 +539,9 @@ fn status() -> Result<()> {
             ),
         };
         println!("  db {:<6} {what}", db.name);
+    }
+    for i in &c.infra {
+        println!("  infra     {} {}", i.tool.bin(), i.dir);
     }
     let all = store::list(&project)?;
     match all.iter().rev().find(|s| !s.automatic) {

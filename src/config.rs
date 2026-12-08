@@ -17,6 +17,9 @@ pub struct Config {
     pub database: Vec<DatabaseConfig>,
     #[serde(default)]
     pub cloud: CloudConfig,
+    /// Terraform, OpenTofu and Pulumi folders.
+    #[serde(default)]
+    pub infra: Vec<crate::infra::InfraConfig>,
 }
 
 /// Syncing savepoint details to the Undoable dashboard after `undo login`.
@@ -133,6 +136,7 @@ impl Config {
                 s += &format!("url = {u:?}\n");
             }
         }
+        s += &crate::infra::render(&self.infra);
         s += "\n[cloud]\n# After `undo login`: savepoint details show in the dashboard, and each savepoint is\n# encrypted on this machine and copied offsite.\n";
         if let Some(p) = &self.cloud.project {
             s += &format!("project = {p:?}\n");

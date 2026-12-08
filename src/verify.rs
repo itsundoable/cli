@@ -81,6 +81,8 @@ fn check(project: &Project, sp: &Savepoint) -> Vec<(String, Result<String>)> {
                 let (n, rows) = crate::data::verify(&objs, schema, tables)?;
                 Ok(format!("{n} tables, {rows} rows, every block intact"))
             })(),
+            Layer::Infra { .. } => crate::objects::Objects::open(project)
+                .and_then(|objs| crate::infra::verify(&objs, layer)),
             Layer::Postgres { file, bytes, .. } => (|| {
                 let path = dir.join(file);
                 let size = std::fs::metadata(&path)

@@ -74,6 +74,7 @@ Going back is itself undoable. Your branches and commits are never touched.
 | **Code** | every file in the folder, except what `.gitignore` skips |
 | **Database** | Postgres, MySQL and SQLite, including Supabase, Neon and PlanetScale |
 | **Env files** | `.env` and friends, values never printed |
+| **Infra** | Terraform, OpenTofu and Pulumi state, never printed. Never applies anything: if real resources changed, `undo to` tells you to run `terraform plan` |
 
 ## Commands
 

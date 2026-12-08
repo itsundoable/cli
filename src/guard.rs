@@ -64,6 +64,32 @@ fn irreversible() -> &'static [Regex] {
     })
 }
 
+// ---- infra (Terraform, OpenTofu, Pulumi) ----
+// The infra layer saves state, but real resources cannot be put back by a savepoint, so these
+// save first and then ask. `terraform plan`, `state list` and `pulumi preview` run untouched.
+
+fn infra_irreversible() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\b(terraform|tofu|terragrunt)\b[^|;&\n]*\s(destroy|apply|import|taint|untaint|force-unlock|run-all)\b",
+            r"\b(terraform|tofu|terragrunt)\b[^|;&\n]*\sstate\s+(rm|push|mv|replace-provider)\b",
+            r"\b(terraform|tofu)\b[^|;&\n]*\sworkspace\s+delete\b",
+            r"\bpulumi\b[^|;&\n]*\s(destroy|down|up|update|import|refresh|cancel)\b",
+            r"\bpulumi\b[^|;&\n]*\sstack\s+(rm|import|change-secrets-provider)\b",
+            r"\bpulumi\b[^|;&\n]*\sstate\s+(delete|edit|move|rename|unprotect|repair)\b",
+        ])
+    })
+}
+
+/// Local state files: the infra layer has a copy.
+fn infra_undoable() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| compile(&[r"\b(rm|mv)\b[^|;&\n]*\.tfstate\b"]))
+}
+
+// ---- end infra ----
+
 fn compile(patterns: &[&str]) -> Vec<Regex> {
     patterns
         .iter()
@@ -77,9 +103,9 @@ fn any(set: &[Regex], t: &str) -> bool {
 
 pub fn classify(text: &str) -> Risk {
     let t = text.to_lowercase();
-    if any(irreversible(), &t) {
+    if any(irreversible(), &t) || any(infra_irreversible(), &t) {
         Risk::Irreversible
-    } else if any(undoable(), &t) {
+    } else if any(undoable(), &t) || any(infra_undoable(), &t) {
         Risk::Undoable
     } else {
         Risk::None
@@ -225,5 +251,42 @@ mod tests {
         ] {
             assert_eq!(classify(c), Risk::Irreversible, "{c}");
         }
+    }
+}
+
+#[cfg(test)]
+mod infra_tests {
+    use super::*;
+
+    #[test]
+    fn infra_commands_save_then_ask() {
+        for c in [
+            "terraform plan",
+            "terraform -chdir=infra plan -out=tf.plan",
+            "terraform state list",
+            "terraform state pull",
+            "tofu plan",
+            "pulumi preview",
+            "terraform plan -destroy",
+        ] {
+            assert_eq!(classify(c), Risk::None, "{c}");
+        }
+        for c in [
+            "terraform destroy -auto-approve",
+            "terraform -chdir=infra apply",
+            "terraform apply -destroy",
+            "tofu destroy",
+            "terraform state rm aws_s3_bucket.logs",
+            "terraform state push old.tfstate",
+            "terraform state mv a b",
+            "terraform import aws_instance.web i-123",
+            "pulumi destroy --yes",
+            "pulumi -C infra up",
+            "pulumi stack rm dev",
+            "pulumi state delete urn:x",
+        ] {
+            assert_eq!(classify(c), Risk::Irreversible, "{c}");
+        }
+        assert_eq!(classify("rm terraform.tfstate"), Risk::Undoable);
     }
 }

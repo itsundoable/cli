@@ -53,6 +53,7 @@ fn owned_paths(project: &Project) -> Vec<String> {
             }
         }
     }
+    out.extend(crate::infra::owned_paths(&project.config.infra));
     out
 }
 

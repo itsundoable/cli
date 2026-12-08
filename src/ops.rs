@@ -3,7 +3,7 @@
 use crate::config::{DatabaseConfig, DatabaseKind};
 use crate::objects::Objects;
 use crate::store::{self, Layer, Project, Savepoint};
-use crate::{code, data, envfiles, pgdump, sqlite};
+use crate::{code, data, envfiles, infra, pgdump, sqlite};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,13 @@ pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepo
                     save_db(project, &objs, db, &history)
                         .with_context(|| format!("saving database \"{}\"", db.name))?,
                 );
+            }
+        }
+        // Infra state. A tool that is missing or logged out skips its layer with a note.
+        if !project.config.infra.is_empty() {
+            let objs = Objects::open(project)?;
+            for ic in &project.config.infra {
+                layers.extend(infra::save(project, &objs, ic));
             }
         }
         Ok(layers)
@@ -280,6 +287,15 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     msg += &format!(", {} skipped because their key was taken", r.skipped);
                 }
                 lines.push((format!("db {name}"), msg));
+            }
+            Layer::Infra { tool, dir, .. } => {
+                let objs = Objects::open(project)?;
+                let current = safety.layers.iter().find(
+                    |l| matches!(l, Layer::Infra { tool: t, dir: d, .. } if t == tool && d == dir),
+                );
+                let (name, msg, n) = infra::restore(project, &objs, target, layer, current)?;
+                lines.push((name, msg));
+                notes.extend(n);
             }
             Layer::Postgres { name, file, .. } => {
                 let db = project
