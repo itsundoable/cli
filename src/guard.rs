@@ -37,6 +37,10 @@ fn undoable() -> &'static [Regex] {
             r"\b(migrate|migration|db:push|db\s+push|db:reset|db\s+reset|db:drop|db:rollback|schema:load|seed)\b",
             r"(>|\btee\b|\bsed\s+-i\b.*)\s*\S*\.env\b",
             r"\bmv\s+.*\.(db|sqlite|sqlite3|env)\b",
+            // Redis and MongoDB.
+            r"\b(flushall|flushdb)\b",
+            r"\b(redis-cli|valkey-cli)\b.*\s(del|unlink|rename|expire)\s",
+            r"\.(drop|dropdatabase|deletemany|deleteone|remove|updatemany|updateone|replaceone|dropindex|dropindexes)\s*\(",
         ])
     })
 }
@@ -212,6 +216,10 @@ mod tests {
             "echo KEY=1 > .env",
             "ALTER TABLE customers DROP COLUMN phone",
             "bin/rails db:migrate",
+            "redis-cli FLUSHALL",
+            "redis-cli -u $REDIS_URL DEL session:1",
+            "mongosh $MONGODB_URI --eval 'db.users.drop()'",
+            "mongosh --eval \"db.orders.deleteMany({})\"",
         ] {
             assert_eq!(classify(c), Risk::Undoable, "{c}");
         }
