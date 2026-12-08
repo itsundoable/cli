@@ -1,6 +1,6 @@
 [package]
 name = "undoable"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 rust-version = "1.88"
 description = "Savepoints and undo for your whole app: code, database and env files."
@@ -24,6 +24,12 @@ chacha20poly1305 = "0.10"
 getrandom = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 flate2 = "1"
+blake3 = { version = "1", default-features = false, features = ["std"] }
+postgres = { version = "0.19", default-features = false }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 
 [dev-dependencies]
 tempfile = "3"
