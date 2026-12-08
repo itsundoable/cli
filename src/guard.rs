@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::sync::OnceLock;
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum Risk {
     None,
     /// A savepoint can take this back.
@@ -23,7 +23,8 @@ pub enum Risk {
     Irreversible,
 }
 
-fn undoable() -> &'static [Regex] {
+/// SQL that changes data or schema.
+fn sql() -> &'static [Regex] {
     static SET: OnceLock<Vec<Regex>> = OnceLock::new();
     SET.get_or_init(|| {
         compile(&[
@@ -32,11 +33,28 @@ fn undoable() -> &'static [Regex] {
             r"\bdelete\s+from\b",
             r"\balter\s+table\b",
             r"\bupdate\s+[\w.]+\s+set\b",
+        ])
+    })
+}
+
+fn undoable() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
             r"\brm\s+(-\S+\s+)*-\S*[rf]",
-            r"\bgit\s+(reset\s+--hard|clean\s+-\S*f|checkout\s+(--\s|\.)|restore\s|stash\s+(drop|clear))",
-            r"\b(migrate|migration|db:push|db\s+push|db:reset|db\s+reset|db:drop|db:rollback|schema:load|seed)\b",
-            r"(>|\btee\b|\bsed\s+-i\b.*)\s*\S*\.env\b",
-            r"\bmv\s+.*\.(db|sqlite|sqlite3|env)\b",
+            r"\bgit\s+(reset\s+--hard|clean\s+-\S*f|checkout\s+(--\s|\.|-f\b|--force\b)|restore\s|stash\s+(drop|clear))",
+            r"\b(migrate|migration|db:push|db\s+push|db:reset|db\s+reset|db:drop|db:rollback|db:setup|db:truncate_all|schema:load|schema:drop|schema:sync|seed)\b",
+            r"\bprisma\s+db\s+execute\b",
+            r"\bdrizzle-kit\s+(push|drop|up)\b",
+            r"\b(manage\.py|django-admin)\s+(flush|sqlflush|reset_db|loaddata)\b",
+            r"\balembic\s+(downgrade|upgrade|stamp)\b",
+            r"(>|\btee\b|\bsed\s+-i\b.*)\s*\S*\.(env|db|sqlite|sqlite3)\b",
+            r"\b(mv|cp)\s+.*\.(db|sqlite|sqlite3|env)\b",
+            // Emptying a file: `> f`, `: > f`, `echo > f`, `cat /dev/null > f`.
+            r"^(:|true)?\s*>\s*[^\s&>]",
+            r#"\becho\s+(-n\s*)?(""|'')?\s*>\s*[^\s&>]"#,
+            r"\b(cat|cp)\s+/dev/null\b",
+            r"\bfind\b.*\s(-delete\b|-exec\s+rm\b)",
         ])
     })
 }
@@ -58,8 +76,31 @@ fn irreversible() -> &'static [Regex] {
             r"\bheroku\s+(apps:destroy|pg:reset)\b",
             r"\bsupabase\s+db\s+reset\b.*--linked",
             r"\bwrangler\s+(d1\s+delete|r2\s+bucket\s+delete|delete)\b",
+            r"\bwrangler\s+d1\s+migrations\s+apply\b.*--remote\b",
+            r"\bturso\s+db\s+(destroy|delete)\b",
+            r"\bfirebase\s+(firestore:delete|database:(remove|set|update)|projects:delete)\b",
+            // MongoDB and Redis are not in savepoints.
+            r"\bdb\.(\w+|getcollection\([^)]*\))\.(drop|deletemany|deleteone|remove|updatemany)\s*\(",
+            r"\bdropdatabase\s*\(",
+            r"\b(flushall|flushdb)\b",
+            r"\bredis-cli\b.*\s(del|unlink)\s",
+            // Docker volumes hold whole local databases.
+            r"\bdocker\s+volume\s+(rm|remove|prune)\b",
+            r"\bdocker(\s+|-)compose\b.*\bdown\b.*\s(-v|--volumes)(\s|$)",
+            r"\bdocker\s+system\s+prune\b.*--volumes\b",
             r"\brm\s+(-\S+\s+)*-\S*r\S*\s+(/|~|\$home)(\s|/?$)",
             r"\b(stripe|sendgrid|mailgun|resend)\b.*\b(refund|send|delete)\b",
+        ])
+    })
+}
+
+/// Sends SQL straight to a remote database (Cloudflare D1, Turso), which savepoints do not cover.
+fn remote_sql() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\bwrangler\s+d1\s+execute\b.*--remote\b",
+            r"\bturso\s+db\s+shell\b",
         ])
     })
 }
@@ -75,15 +116,116 @@ fn any(set: &[Regex], t: &str) -> bool {
     set.iter().any(|r| r.is_match(t))
 }
 
-pub fn classify(text: &str) -> Risk {
-    let t = text.to_lowercase();
-    if any(irreversible(), &t) {
+/// Folders a tool rebuilds, and lockfiles: `rm -rf` of only these runs untouched.
+const REBUILT: &[&str] = &[
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".output",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".vite",
+    ".expo",
+    ".vercel",
+    ".netlify",
+    ".angular",
+    "coverage",
+    "target",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    ".gradle",
+    ".dart_tool",
+    "pods",
+    "deriveddata",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "bun.lock",
+];
+
+/// `rm` of build output or caches only, like `rm -rf node_modules .next`.
+fn removes_only_rebuilt(part: &str) -> bool {
+    let mut words = part.split_whitespace().peekable();
+    if words.peek() == Some(&"sudo") {
+        words.next();
+    }
+    if words.next() != Some("rm") {
+        return false;
+    }
+    let targets: Vec<&str> = words.filter(|w| !w.starts_with('-')).collect();
+    !targets.is_empty()
+        && targets.iter().all(|t| {
+            let t = t.trim_matches(|c| c == '"' || c == '\'');
+            !t.contains("..") && !t.contains('$') && t.split('/').any(|p| REBUILT.contains(&p))
+        })
+}
+
+/// Commands that only read, like `grep -r "DROP TABLE" src`.
+fn only_reads(part: &str) -> bool {
+    if part.contains('>') {
+        return false;
+    }
+    let mut words = part.split_whitespace();
+    match words.next().unwrap_or("") {
+        "grep" | "rg" | "ag" | "ack" | "cat" | "bat" | "less" | "more" | "head" | "tail" | "ls"
+        | "tree" | "wc" | "which" | "man" | "stat" => true,
+        "git" => matches!(
+            words.next(),
+            Some("log" | "show" | "diff" | "grep" | "status" | "blame")
+        ),
+        _ => false,
+    }
+}
+
+fn classify_part(part: &str) -> Risk {
+    let part = part.trim();
+    if part.is_empty() || only_reads(part) || removes_only_rebuilt(part) {
+        return Risk::None;
+    }
+    // `git restore --staged` only touches the index.
+    if part.starts_with("git restore") && part.contains("--staged") && !part.contains("--worktree")
+    {
+        return Risk::None;
+    }
+    if any(irreversible(), part) {
         Risk::Irreversible
-    } else if any(undoable(), &t) {
+    } else if any(sql(), part) || any(undoable(), part) {
         Risk::Undoable
     } else {
         Risk::None
     }
+}
+
+pub fn classify(text: &str) -> Risk {
+    let t = text.to_lowercase();
+    // Each command of a chain on its own, so `rm -rf node_modules && rm -rf data` is still caught.
+    let chain = t.replace("&&", "\n").replace("||", "\n");
+    let risk = chain
+        .split(['\n', ';', '|'])
+        .map(classify_part)
+        .max()
+        .unwrap_or(Risk::None);
+    if risk < Risk::Irreversible && any(remote_sql(), &t) && any(sql(), &t) {
+        return Risk::Irreversible;
+    }
+    risk
+}
+
+/// A plain `undo ...` command saves by itself, so guarding it would only add a savepoint.
+fn is_undo_itself(command: &str) -> bool {
+    let c = command.trim();
+    (c == "undo" || c.starts_with("undo "))
+        && !c.contains(['\n', ';', '&', '|', '>', '<', '`', '$'])
 }
 
 /// Every string inside the tool input: a shell command, or the SQL an MCP database tool receives.
@@ -115,10 +257,14 @@ fn decide(text: &str) -> Verdict {
     if risk == Risk::None {
         return Verdict::Allow(None);
     }
-    let Ok(project) = Project::find() else {
-        return Verdict::Allow(None);
-    };
-    let saved = ops::save(&project, &format!("before: {}", short(text)), false);
+    match Project::find() {
+        Ok(project) => save_first(&project, risk, text),
+        Err(_) => Verdict::Allow(None),
+    }
+}
+
+fn save_first(project: &Project, risk: Risk, what: &str) -> Verdict {
+    let saved = ops::save(project, &format!("before: {}", short(what)), false);
     let id = match &saved {
         Ok((sp, _)) => {
             offsite::in_background();
@@ -136,6 +282,43 @@ fn decide(text: &str) -> Verdict {
     }
 }
 
+/// A file edit worth a savepoint: it changes a saved env file, or removes a big part of a file.
+/// Ordinary edits cost one quick check and no savepoint.
+fn risky_edit(project: &Project, tool: &str, input: &Value) -> Option<String> {
+    let full = std::path::Path::new(input.get("file_path")?.as_str()?)
+        .canonicalize()
+        .ok()?;
+    let rel = full
+        .strip_prefix(project.root.canonicalize().ok()?)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let label = format!("edit {rel}");
+    if project.config.env.files.contains(&rel) {
+        return Some(label);
+    }
+    let lines = |v: Option<&Value>| v.and_then(Value::as_str).map_or(0, |s| s.lines().count());
+    let removed = match tool {
+        "Write" => {
+            let old = std::fs::metadata(&full).ok()?.len();
+            let new = input
+                .get("content")
+                .and_then(Value::as_str)
+                .map_or(0, str::len) as u64;
+            return (old >= 2000 && new < old / 2).then_some(label);
+        }
+        "Edit" => lines(input.get("old_string")).saturating_sub(lines(input.get("new_string"))),
+        "MultiEdit" => input
+            .get("edits")?
+            .as_array()?
+            .iter()
+            .map(|e| lines(e.get("old_string")).saturating_sub(lines(e.get("new_string"))))
+            .sum(),
+        _ => 0,
+    };
+    (removed >= 30).then_some(label)
+}
+
 pub fn run(agent: &str, session_start: bool) -> Result<i32> {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -145,15 +328,16 @@ pub fn run(agent: &str, session_start: bool) -> Result<i32> {
     }
 
     if session_start {
-        // A fresh savepoint for every agent session, and a note so the agent knows how to go back.
+        // A fresh savepoint for every agent session, and the rules so the agent knows how to go back.
         let Ok(project) = Project::find() else {
             return Ok(0);
         };
         if let Ok((sp, _)) = ops::save(&project, "agent session started", false) {
             offsite::in_background();
             let note = format!(
-                "Undoable is on in this project. Savepoint {} was made as this session started. Risky commands are saved automatically before they run. If something breaks, run `undo to last` (or `undo to {}`) and tell the user.",
-                sp.id, sp.id
+                "Savepoint {} was made as this session started. Risky commands are saved automatically before they run.\n\n{}",
+                sp.id,
+                crate::hooks::RULES
             );
             println!(
                 "{}",
@@ -163,12 +347,33 @@ pub fn run(agent: &str, session_start: bool) -> Result<i32> {
         return Ok(0);
     }
 
-    let mut parts = vec![];
-    strings(event.get("tool_input").unwrap_or(&event), &mut parts);
-    if let Some(c) = event.get("command").and_then(Value::as_str) {
-        parts.push(c.to_string());
-    }
-    let verdict = decide(&parts.join("\n"));
+    let tool = event.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let tool_input = event.get("tool_input").unwrap_or(&event);
+    let command = tool_input
+        .get("command")
+        .or(event.get("command"))
+        .and_then(Value::as_str);
+    let verdict = if matches!(tool, "Write" | "Edit" | "MultiEdit") {
+        match Project::find() {
+            Ok(p) => match risky_edit(&p, tool, tool_input) {
+                Some(what) => save_first(&p, Risk::Undoable, &what),
+                None => Verdict::Allow(None),
+            },
+            Err(_) => Verdict::Allow(None),
+        }
+    } else if tool.starts_with("mcp__undoable__")
+        || tool.starts_with("undo_")
+        || command.is_some_and(is_undo_itself)
+    {
+        Verdict::Allow(None)
+    } else {
+        let mut parts = vec![];
+        strings(tool_input, &mut parts);
+        if let Some(c) = event.get("command").and_then(Value::as_str) {
+            parts.push(c.to_string());
+        }
+        decide(&parts.join("\n"))
+    };
 
     let out = match (agent, verdict) {
         ("cursor", Verdict::Allow(msg)) => {
@@ -191,39 +396,161 @@ pub fn run(agent: &str, session_start: bool) -> Result<i32> {
 mod tests {
     use super::*;
 
+    fn check(risk: Risk, commands: &[&str]) {
+        for c in commands {
+            assert_eq!(classify(c), risk, "{c}");
+        }
+    }
+
     #[test]
     fn sorts_commands_by_risk() {
-        for c in [
-            "ls -la",
-            "npm test",
-            "git status",
-            "cat .env.example",
-            "SELECT * FROM users",
-            "git push origin main",
-        ] {
-            assert_eq!(classify(c), Risk::None, "{c}");
-        }
-        for c in [
-            "psql $DATABASE_URL -c 'DROP TABLE users'",
-            "sqlite3 app.db \"delete from users\"",
-            "npx prisma migrate dev",
-            "rm -rf src/",
-            "git reset --hard HEAD~3",
-            "echo KEY=1 > .env",
-            "ALTER TABLE customers DROP COLUMN phone",
-            "bin/rails db:migrate",
-        ] {
-            assert_eq!(classify(c), Risk::Undoable, "{c}");
-        }
-        for c in [
-            "git push --force origin main",
-            "terraform destroy",
-            "DROP DATABASE prod",
-            "kubectl delete ns app",
-            "rm -rf ~",
-            "fly apps destroy myapp",
-        ] {
-            assert_eq!(classify(c), Risk::Irreversible, "{c}");
-        }
+        check(
+            Risk::None,
+            &[
+                "ls -la",
+                "npm test",
+                "git status",
+                "cat .env.example",
+                "SELECT * FROM users",
+                "git push origin main",
+            ],
+        );
+        check(
+            Risk::Undoable,
+            &[
+                "psql $DATABASE_URL -c 'DROP TABLE users'",
+                "sqlite3 app.db \"delete from users\"",
+                "npx prisma migrate dev",
+                "rm -rf src/",
+                "git reset --hard HEAD~3",
+                "echo KEY=1 > .env",
+                "ALTER TABLE customers DROP COLUMN phone",
+                "bin/rails db:migrate",
+            ],
+        );
+        check(
+            Risk::Irreversible,
+            &[
+                "git push --force origin main",
+                "terraform destroy",
+                "DROP DATABASE prod",
+                "kubectl delete ns app",
+                "rm -rf ~",
+                "fly apps destroy myapp",
+            ],
+        );
+    }
+
+    #[test]
+    fn what_vibe_coders_run_is_saved_first() {
+        check(
+            Risk::Undoable,
+            &[
+                "npx prisma migrate reset --force",
+                "npx prisma db push --force-reset",
+                "npx prisma migrate dev --name add_orders",
+                "npx prisma db execute --file fix.sql",
+                "npx drizzle-kit push",
+                "npx drizzle-kit drop",
+                "supabase db reset",
+                "supabase db push",
+                "bin/rails db:drop db:create",
+                "rails db:reset",
+                "rake db:migrate",
+                "python manage.py flush --no-input",
+                "python manage.py migrate shop 0003",
+                "alembic downgrade -1",
+                "npx knex migrate:rollback --all",
+                "npx sequelize-cli db:migrate:undo:all",
+                "npx typeorm schema:drop",
+                "wrangler d1 execute DB --local --command 'DELETE FROM users'",
+                "git clean -fdx",
+                "git checkout -- .",
+                "git checkout .",
+                "git restore .",
+                "rm -rf data/",
+                "rm -rf public/uploads",
+                "rm -rf node_modules data",
+                "rm -rf node_modules && rm -rf uploads",
+                "> app.log",
+                ": > data/orders.json",
+                "echo '' > notes.md",
+                "cat /dev/null > db.json",
+                "find . -name '*.png' -delete",
+                "find uploads -type f -exec rm {} +",
+                "cp backup.db data/app.db",
+                "cat seed.sql > data/app.db",
+            ],
+        );
+    }
+
+    #[test]
+    fn what_a_savepoint_cannot_cover_asks_first() {
+        check(
+            Risk::Irreversible,
+            &[
+                "mongosh $MONGO_URL --eval 'db.users.drop()'",
+                "mongosh --eval \"db.orders.deleteMany({})\"",
+                "mongosh app --eval 'db.dropDatabase()'",
+                "redis-cli FLUSHALL",
+                "redis-cli -n 2 flushdb",
+                "redis-cli DEL session:123",
+                "wrangler d1 execute prod-db --remote --command \"DROP TABLE users\"",
+                "wrangler d1 execute prod-db --command \"DELETE FROM a; DELETE FROM b\" --remote",
+                "wrangler d1 migrations apply prod-db --remote",
+                "turso db shell mydb \"DELETE FROM users\"",
+                "turso db destroy mydb",
+                "firebase firestore:delete --all-collections -f",
+                "firebase database:remove /users",
+                "docker volume rm app_pgdata",
+                "docker compose down -v",
+                "docker-compose down --volumes",
+                "docker system prune -a --volumes",
+                "supabase db reset --linked",
+            ],
+        );
+    }
+
+    #[test]
+    fn everyday_commands_pass_untouched() {
+        check(
+            Risk::None,
+            &[
+                "git checkout -b feature/login",
+                "git checkout main",
+                "git switch -c fix",
+                "git restore --staged src/app.ts",
+                "git log --grep migrate",
+                "rm -rf node_modules",
+                "rm -rf dist",
+                "rm -rf .next",
+                "rm -rf node_modules package-lock.json && npm install",
+                "rm -rf apps/web/.next node_modules/.cache",
+                "npm run build &> build.log",
+                "npm run dev 2>&1 | tee dev.log",
+                "grep -rn 'DROP TABLE' src",
+                "cat prisma/migrate.ts",
+                "npx prisma generate",
+                "npx prisma studio",
+                "npx drizzle-kit generate",
+                "docker compose down",
+                "docker compose up -d",
+                "redis-cli GET key",
+                "mongosh --eval 'db.users.find()'",
+                "wrangler d1 execute prod-db --remote --command 'SELECT * FROM users'",
+                "find . -name '*.ts'",
+                "firebase deploy",
+                "echo hello > notes.txt",
+                "supabase start",
+            ],
+        );
+    }
+
+    #[test]
+    fn undo_itself_is_not_guarded() {
+        assert!(is_undo_itself("undo save \"before drop table users\""));
+        assert!(is_undo_itself("undo to last"));
+        assert!(!is_undo_itself("undo save x && psql -c 'drop table users'"));
+        assert!(!is_undo_itself("undoable"));
     }
 }

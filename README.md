@@ -61,9 +61,9 @@ Builds for macOS, Linux and Windows. From source: `cargo install --path .`
 
 ## How it works
 
-1. **`undo init`** finds your git repo, `.env` files and database, and adds hooks for Claude Code, Cursor and `AGENTS.md`.
+1. **`undo init`** finds your git repo, `.env` files and database, and sets up your agents: hooks, an MCP server and a short note on the rules.
 2. **Before a risky command**, like `DROP TABLE`, a migration or `rm -rf`, a savepoint is made automatically. Commands that cannot be undone, like a force push, wait for you.
-3. **`undo to last`** puts code, database and env files back to that moment. Rows your users created since are kept.
+3. **To go back, just ask your agent**: "undo that", "go back to before it broke", in any language. It runs `undo to last`, which puts code, database and env files back to that moment. Rows your users created since are kept.
 
 Going back is itself undoable. Your branches and commits are never touched.
 
@@ -104,7 +104,7 @@ Signs in with GitHub. Savepoints are then encrypted on your machine, copied offs
 No. It never commits, switches branch or moves `HEAD`. A restore shows up as normal uncommitted changes.
 
 **Does it work with any agent?**
-Yes. Claude Code and Cursor get hooks. Codex, Copilot and others read the note in `AGENTS.md`.
+Yes. Claude Code and Cursor get hooks and the `undo mcp` server. Codex, Copilot, Gemini, Windsurf and Cline get a short note (`AGENTS.md` and their own rule files).
 
 **Does saving often fill my disk?**
 No. Each savepoint only stores what changed since the last one, so a hundred savepoints of a big database cost little more than one.

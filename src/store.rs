@@ -127,11 +127,21 @@ pub struct TableMark {
     pub max_rowid: Option<i64>,
 }
 
+static AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Names the agent behind this process, for example the client of `undo mcp`.
+pub fn set_actor(name: &str) {
+    let _ = AGENT.set(name.to_string());
+}
+
 pub fn actor() -> String {
     if let Ok(a) = std::env::var("UNDOABLE_ACTOR")
         && !a.trim().is_empty()
     {
         return a.trim().to_string();
+    }
+    if let Some(a) = AGENT.get() {
+        return a.clone();
     }
     if std::env::var_os("CLAUDECODE").is_some() {
         return "claude code".into();

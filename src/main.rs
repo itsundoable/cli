@@ -8,6 +8,7 @@ mod envfiles;
 mod guard;
 mod hooks;
 mod init;
+mod mcp;
 mod objects;
 mod offsite;
 mod ops;
@@ -119,8 +120,14 @@ enum Command {
         #[arg(value_parser = ["show", "import"], default_value = "show")]
         action: String,
     },
-    /// Install the agent hooks (Claude Code, Cursor, AGENTS.md) again
+    /// Set up the agents again: hooks, MCP server and instructions
     Hooks,
+    /// MCP server for coding agents, over stdin and stdout
+    Mcp {
+        /// The project folder (default: the current one)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
     /// Called by coding agents before each command. Saves before risky ones
     #[command(hide = true)]
     Guard {
@@ -159,41 +166,17 @@ fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Log { limit, json } => log(limit, json).map(|_| 0),
-        Command::Diff { savepoint } => diff(savepoint.as_deref().unwrap_or("last")).map(|_| 0),
-        Command::To { savepoint, exact } => {
-            let project = Project::find()?;
-            let target = match store::resolve(&project, &savepoint) {
-                Ok(t) => t,
-                // Not on this machine: maybe it is offsite.
-                Err(e) if savepoint != "last" && cloud::load().is_some() => {
-                    if offsite::pull(&project, Some(&savepoint), true).unwrap_or(0) == 0 {
-                        return Err(e);
-                    }
-                    println!("{} brought {savepoint} back from offsite", ui::ok("↓"));
-                    store::resolve(&project, &savepoint)?
-                }
-                Err(e) => return Err(e),
-            };
-            println!(
-                "{} going back to {} {}",
-                ui::warn("◀◀"),
-                ui::bold(&target.id),
-                ui::dim(&format!("({})", target.message))
-            );
-            let r = ops::go_to(&project, &target, !exact)?;
-            cloud::sync_quietly(&project, &r.safety);
-            cloud::report_undo(&project, &target.id, &r.safety.id, exact);
-            for (layer, msg) in &r.lines {
-                println!("{} {:<9} {msg}", ui::ok("✓"), layer);
-            }
-            for note in &r.notes {
-                println!("{} {note}", ui::warn("!"));
-            }
-            println!("{} back in {}", ui::ok("✓"), ui::seconds(r.took));
-            println!(
+        Command::Diff { savepoint } => {
+            print!(
                 "{}",
-                ui::dim(&format!("  Changed your mind? undo to {}", r.safety.id))
+                diff_text(&Project::find()?, savepoint.as_deref().unwrap_or("last"))?
             );
+            Ok(0)
+        }
+        Command::To { savepoint, exact } => {
+            go_back(&Project::find()?, &savepoint, exact, &mut |line| {
+                println!("{line}")
+            })?;
             Ok(0)
         }
         Command::Run { command } => {
@@ -216,7 +199,10 @@ fn run(command: Command) -> Result<i32> {
             }
             Ok(code)
         }
-        Command::Status => status().map(|_| 0),
+        Command::Status => {
+            print!("{}", status_text()?);
+            Ok(0)
+        }
         Command::Login { no_browser } => cloud::login(!no_browser).map(|_| 0),
         Command::Logout => cloud::logout().map(|_| 0),
         Command::Whoami => cloud::whoami().map(|_| 0),
@@ -285,11 +271,65 @@ fn run(command: Command) -> Result<i32> {
             _ => offsite::key_show().map(|_| 0),
         },
         Command::Hooks => hooks::install(&Project::find()?.root).map(|_| 0),
+        Command::Mcp { dir } => mcp::run(dir),
         Command::Guard {
             agent,
             session_start,
         } => guard::run(&agent, session_start),
     }
+}
+
+/// `undo to`: finds the savepoint (here or offsite), goes back, and tells each step to `say`.
+fn go_back(
+    project: &Project,
+    wanted: &str,
+    exact: bool,
+    say: &mut dyn FnMut(String),
+) -> Result<ops::Restored> {
+    let target = match store::resolve(project, wanted) {
+        Ok(t) => t,
+        // Not on this machine: maybe it is offsite.
+        Err(e) if wanted != "last" && cloud::load().is_some() => {
+            if offsite::pull(project, Some(wanted), true).unwrap_or(0) == 0 {
+                return Err(e);
+            }
+            say(format!(
+                "{} brought {wanted} back from offsite",
+                ui::ok("↓")
+            ));
+            store::resolve(project, wanted)?
+        }
+        Err(e) => return Err(e),
+    };
+    say(format!(
+        "{} going back to {} {}",
+        ui::warn("◀◀"),
+        ui::bold(&target.id),
+        ui::dim(&format!("({})", target.message))
+    ));
+    let r = ops::go_to(project, &target, !exact)?;
+    cloud::sync_quietly(project, &r.safety);
+    cloud::report_undo(project, &target.id, &r.safety.id, exact);
+    for (layer, msg) in &r.lines {
+        say(format!("{} {:<9} {msg}", ui::ok("✓"), layer));
+    }
+    for note in &r.notes {
+        say(format!("{} {note}", ui::warn("!")));
+    }
+    say(format!("{} back in {}", ui::ok("✓"), ui::seconds(r.took)));
+    say(ui::dim(&format!(
+        "  Changed your mind? undo to {}",
+        r.safety.id
+    )));
+    Ok(r)
+}
+
+/// Adds a line to a String, the way println! writes one to stdout.
+macro_rules! say {
+    ($out:expr, $($arg:tt)*) => {{
+        use std::fmt::Write as _;
+        let _ = writeln!($out, $($arg)*);
+    }};
 }
 
 fn print_saved(sp: &store::Savepoint, took: std::time::Duration) {
@@ -342,11 +382,12 @@ fn log(limit: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn diff(wanted: &str) -> Result<()> {
-    let project = Project::find()?;
-    let sp = store::resolve(&project, wanted)?;
+fn diff_text(project: &Project, wanted: &str) -> Result<String> {
+    let mut out = String::new();
+    let sp = store::resolve(project, wanted)?;
     let dir = project.savepoint_dir(&sp.id);
-    println!(
+    say!(
+        out,
         "Since {} {}",
         ui::bold(&sp.id),
         ui::dim(&format!("({})", sp.message))
@@ -355,61 +396,66 @@ fn diff(wanted: &str) -> Result<()> {
     for layer in &sp.layers {
         match layer {
             Layer::Code { commit, .. } => {
-                let changes = code::diff(&project, commit)?;
+                let changes = code::diff(project, commit)?;
                 if changes.is_empty() {
                     continue;
                 }
                 any = true;
-                println!("\n{}", ui::bold("code"));
+                say!(out, "\n{}", ui::bold("code"));
                 for (s, path) in changes.iter().take(40) {
                     let tag = match s {
                         'A' => ui::ok("added  "),
                         'D' => ui::bad("deleted"),
                         _ => ui::warn("changed"),
                     };
-                    println!("  {tag} {path}");
+                    say!(out, "  {tag} {path}");
                 }
                 if changes.len() > 40 {
-                    println!("  {}", ui::dim(&format!("and {} more", changes.len() - 40)));
+                    say!(
+                        out,
+                        "  {}",
+                        ui::dim(&format!("and {} more", changes.len() - 40))
+                    );
                 }
             }
             Layer::Env { files } => {
-                for d in envfiles::diff(&project, &dir, files)? {
+                for d in envfiles::diff(project, &dir, files)? {
                     any = true;
-                    println!("\n{} {}", ui::bold("env"), d.path);
+                    say!(out, "\n{} {}", ui::bold("env"), d.path);
                     for k in &d.added {
-                        println!("  {} {k}", ui::ok("added  "));
+                        say!(out, "  {} {k}", ui::ok("added  "));
                     }
                     for k in &d.removed {
-                        println!("  {} {k}", ui::bad("removed"));
+                        say!(out, "  {} {k}", ui::bad("removed"));
                     }
                     for k in &d.changed {
-                        println!("  {} {k}", ui::warn("changed"));
+                        say!(out, "  {} {k}", ui::warn("changed"));
                     }
                 }
             }
             Layer::Sqlite {
                 name, path, tables, ..
             } => {
-                let changes = sqlite::diff(&project, path, tables)?;
+                let changes = sqlite::diff(project, path, tables)?;
                 if changes.is_empty() {
                     continue;
                 }
                 any = true;
-                println!("\n{} {name}", ui::bold("db"));
+                say!(out, "\n{} {name}", ui::bold("db"));
                 for t in changes {
                     match (t.then, t.now) {
                         (None, Some(n)) => {
-                            println!("  {} table {} ({n} rows)", ui::ok("added  "), t.name)
+                            say!(out, "  {} table {} ({n} rows)", ui::ok("added  "), t.name)
                         }
-                        (Some(_), None) => println!("  {} table {}", ui::bad("dropped"), t.name),
+                        (Some(_), None) => say!(out, "  {} table {}", ui::bad("dropped"), t.name),
                         (Some(a), Some(b)) => {
                             let extra = if t.new_rows > 0 {
                                 format!(", {} new", t.new_rows)
                             } else {
                                 String::new()
                             };
-                            println!(
+                            say!(
+                                out,
                                 "  {} {}  {a} → {b} rows{extra}",
                                 ui::warn("changed"),
                                 t.name
@@ -425,21 +471,21 @@ fn diff(wanted: &str) -> Result<()> {
                 tables,
                 ..
             } => {
-                let objs = objects::Objects::open(&project)?;
+                let objs = objects::Objects::open(project)?;
                 let then = data::load_schema(&objs, schema)?;
-                let now = ops::snapshot_now(&project, &objs, name)?;
+                let now = ops::snapshot_now(project, &objs, name)?;
                 let changes = data::compare(&objs, (&then, tables), (&now.0, &now.1))?;
                 if changes.is_empty() {
                     continue;
                 }
                 any = true;
-                println!("\n{} {name}", ui::bold("db"));
+                say!(out, "\n{} {name}", ui::bold("db"));
                 for t in changes {
                     match (t.then, t.now) {
                         (None, Some(n)) => {
-                            println!("  {} table {} ({n} rows)", ui::ok("added  "), t.name)
+                            say!(out, "  {} table {} ({n} rows)", ui::ok("added  "), t.name)
                         }
-                        (Some(_), None) => println!("  {} table {}", ui::bad("dropped"), t.name),
+                        (Some(_), None) => say!(out, "  {} table {}", ui::bad("dropped"), t.name),
                         (Some(a), Some(b)) => {
                             let mut parts = vec![];
                             if t.reshaped {
@@ -454,7 +500,8 @@ fn diff(wanted: &str) -> Result<()> {
                             if t.removed > 0 {
                                 parts.push(format!("{} deleted", t.removed));
                             }
-                            println!(
+                            say!(
+                                out,
                                 "  {} {}  {a} → {b} rows, {}",
                                 ui::warn("changed"),
                                 t.name,
@@ -467,7 +514,8 @@ fn diff(wanted: &str) -> Result<()> {
             }
             Layer::Postgres { name, .. } => {
                 any = true;
-                println!(
+                say!(
+                    out,
                     "\n{} {name} {}",
                     ui::bold("db"),
                     ui::dim("(postgres changes are not compared yet)")
@@ -476,16 +524,18 @@ fn diff(wanted: &str) -> Result<()> {
         }
     }
     if !any {
-        println!("{}", ui::dim("Nothing changed."));
+        say!(out, "{}", ui::dim("Nothing changed."));
     }
-    Ok(())
+    Ok(out)
 }
 
-fn status() -> Result<()> {
+fn status_text() -> Result<String> {
+    let mut out = String::new();
     let project = Project::find()?;
     let c = &project.config;
-    println!("{}", ui::bold(&project.root.display().to_string()));
-    println!(
+    say!(out, "{}", ui::bold(&project.root.display().to_string()));
+    say!(
+        out,
         "  code      {}",
         if c.code.enabled {
             "git working tree".into()
@@ -493,7 +543,8 @@ fn status() -> Result<()> {
             ui::dim("off")
         }
     );
-    println!(
+    say!(
+        out,
         "  env       {}",
         if c.env.files.is_empty() {
             ui::dim("none")
@@ -517,24 +568,26 @@ fn status() -> Result<()> {
                     .unwrap_or("(url in config)")
             ),
         };
-        println!("  db {:<6} {what}", db.name);
+        say!(out, "  db {:<6} {what}", db.name);
     }
     let all = store::list(&project)?;
     match all.iter().rev().find(|s| !s.automatic) {
-        Some(sp) => println!(
+        Some(sp) => say!(
+            out,
             "\n{} savepoints. Last: {} {}",
             all.len(),
             ui::bold(&sp.id),
             sp.message
         ),
-        None => println!("\nNo savepoints yet."),
+        None => say!(out, "\nNo savepoints yet."),
     }
     let offsite = all
         .iter()
         .filter(|s| offsite::is_offsite(&project, &s.id))
         .count();
     match cloud::load() {
-        Some(creds) => println!(
+        Some(creds) => say!(
+            out,
             "Signed in as {} · project {} · {offsite} of {} offsite · daily {}",
             creds.login,
             cloud::project_name(&project),
@@ -545,10 +598,11 @@ fn status() -> Result<()> {
                 "off"
             }
         ),
-        None => println!(
+        None => say!(
+            out,
             "{}",
             ui::dim("Not signed in, so savepoints stay on this machine. Run undo login.")
         ),
     }
-    Ok(())
+    Ok(out)
 }
