@@ -20,6 +20,9 @@ pub struct Config {
     /// Terraform, OpenTofu and Pulumi folders.
     #[serde(default)]
     pub infra: Vec<crate::infra::InfraConfig>,
+    /// DNS zones.
+    #[serde(default)]
+    pub dns: Vec<crate::dns::DnsConfig>,
     #[serde(default)]
     pub files: FilesConfig,
     /// Data undoable has no driver for: how to export it into a folder and import it back.
@@ -164,6 +167,7 @@ impl Config {
             }
         }
         s += &crate::infra::render(&self.infra);
+        s += &crate::dns::render(&self.dns);
         s += "\n[cloud]\n# After `undo login`: savepoint details show in the dashboard, and each savepoint is\n# encrypted on this machine and copied offsite.\n";
         if let Some(p) = &self.cloud.project {
             s += &format!("project = {p:?}\n");

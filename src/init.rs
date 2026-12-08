@@ -165,6 +165,16 @@ pub fn run(force: bool) -> Result<()> {
         },
         database,
         infra: crate::infra::detect(&root),
+        // Zones the Cloudflare token in the environment or .env can see; `init --force` keeps the rest.
+        dns: {
+            let mut d = Config::load(&root).map(|c| c.dns).unwrap_or_default();
+            for z in crate::dns::detect(&root) {
+                if !d.iter().any(|x| x.zone == z.zone) {
+                    d.push(z);
+                }
+            }
+            d
+        },
         // Custom sources cannot be detected, so `init --force` keeps the ones already there.
         custom: Config::load(&root).map(|c| c.custom).unwrap_or_default(),
     };

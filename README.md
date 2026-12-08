@@ -76,6 +76,7 @@ Going back is itself undoable. Your branches and commits are never touched.
 | **Files** | folders git ignores, like `uploads/` and `storage/` |
 | **Env files** | `.env` and friends, values never printed |
 | **Infra** | Terraform, OpenTofu and Pulumi state. Never applies anything: if real resources changed, `undo to` tells you to run `terraform plan` |
+| **DNS** | every record of a Cloudflare zone. `undo to` puts records back, removes ones added since and sets changed ones back. Add `[[dns]] zone = "example.com"` and a `CLOUDFLARE_API_TOKEN` with Zone, DNS, Edit |
 | **Anything else** | Firestore, S3, a search index: give a command to export it and one to import it |
 
 `undo scan` lists data your app uses that is not protected yet.

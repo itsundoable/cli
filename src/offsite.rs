@@ -261,7 +261,10 @@ fn entries_of(project: &Project, id: &str) -> Result<Vec<(String, Vec<u8>)>> {
     }
     // Infra state travels like database blocks: only inside the encrypted copy.
     for l in &sp.layers {
-        for h in crate::infra::objects_of(l) {
+        for h in crate::infra::objects_of(l)
+            .into_iter()
+            .chain(crate::dns::objects_of(l))
+        {
             if needed.insert(h.clone()) {
                 let objs = crate::objects::Objects::open(project)?;
                 entries.push((format!("{OBJECTS}{h}"), objs.get_raw(&h)?));

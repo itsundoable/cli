@@ -5,6 +5,7 @@ mod code;
 mod config;
 mod custom;
 mod data;
+mod dns;
 mod envfiles;
 mod files;
 mod guard;
@@ -543,6 +544,14 @@ fn diff_text(project: &Project, wanted: &str) -> Result<String> {
                     any = true;
                     say!(out, "\n{} {label}", ui::bold("infra"));
                     out.push_str(&infra::changes_text(&changes));
+                }
+            }
+            Layer::Dns { .. } => {
+                let objs = objects::Objects::open(project)?;
+                if let Some((zone, plan)) = dns::diff(project, &objs, layer)? {
+                    any = true;
+                    say!(out, "\n{} {zone}", ui::bold("dns"));
+                    out.push_str(&dns::changes_text(&plan));
                 }
             }
             Layer::Custom { name, .. } => {

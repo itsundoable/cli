@@ -148,11 +148,39 @@ fn mongo_cmds() -> &'static [Regex] {
     })
 }
 
+/// Cloudflare DNS changes: undoable when the project saves that zone, else save-then-ask.
+fn cloudflare_dns_cmds() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\bflarectl\b.*\bdns\s+(create|create-or-update|update|delete|import)\b",
+            r"\bcf\s+dns\b.*\b(create|update|edit|delete|import)\b",
+            r"\bcurl\b.*\bdns_records\b.*(-x|--request)\s*(post|put|patch|delete)\b",
+            r"\bcurl\b.*(-x|--request)\s*(post|put|patch|delete)\b.*\bdns_records\b",
+        ])
+    })
+}
+
+/// DNS changes at other providers, which savepoints do not cover.
+fn other_dns_cmds() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\baws\s+route53\s+(change-resource-record-sets|delete-hosted-zone)\b",
+            r"\bgcloud\s+dns\s+record-sets\s+(create|update|delete|transaction)\b",
+            r"\bdoctl\s+compute\s+domain\s+(records\s+)?(create|update|delete)\b",
+            r"\baz\s+network\s+dns\s+record-set\b.*\s(create|update|delete|add-record|remove-record)\b",
+        ])
+    })
+}
+
 /// Which databases outside SQL this project's savepoints hold.
 #[derive(Clone, Copy, Default)]
 pub struct Covered {
     pub redis: bool,
     pub mongo: bool,
+    /// A Cloudflare DNS zone.
+    pub dns: bool,
 }
 
 impl Covered {
@@ -162,6 +190,7 @@ impl Covered {
         Self {
             redis: has(DatabaseKind::Redis),
             mongo: has(DatabaseKind::Mongodb),
+            dns: !project.config.dns.is_empty(),
         }
     }
 }
@@ -258,8 +287,14 @@ fn classify_part(part: &str, cov: Covered) -> Risk {
     {
         return Risk::None;
     }
-    if any(irreversible(), part) || any(infra_irreversible(), part) {
+    if any(irreversible(), part) || any(infra_irreversible(), part) || any(other_dns_cmds(), part) {
         Risk::Irreversible
+    } else if any(cloudflare_dns_cmds(), part) {
+        if cov.dns {
+            Risk::Undoable
+        } else {
+            Risk::Irreversible
+        }
     } else if any(redis_cmds(), part) {
         if cov.redis {
             Risk::Undoable
@@ -676,6 +711,7 @@ mod infra_tests {
         let both = Covered {
             redis: true,
             mongo: true,
+            dns: false,
         };
         for c in [
             "redis-cli FLUSHALL",
@@ -689,11 +725,42 @@ mod infra_tests {
         let redis_only = Covered {
             redis: true,
             mongo: false,
+            dns: false,
         };
         assert_eq!(
             classify_in("mongosh --eval 'db.x.drop()'", redis_only),
             Risk::Irreversible
         );
         assert_eq!(classify_in("redis-cli get k", both), Risk::None);
+    }
+
+    #[test]
+    fn dns_changes_are_undoable_only_when_the_zone_is_saved() {
+        let zone = Covered {
+            dns: true,
+            ..Default::default()
+        };
+        for c in [
+            "flarectl dns delete --zone example.com --id 123",
+            "curl -X DELETE https://api.cloudflare.com/client/v4/zones/z/dns_records/r -H \"Authorization: Bearer $T\"",
+            "curl https://api.cloudflare.com/client/v4/zones/z/dns_records --request POST --data '{}'",
+        ] {
+            assert_eq!(classify(c), Risk::Irreversible, "{c}");
+            assert_eq!(classify_in(c, zone), Risk::Undoable, "{c}");
+        }
+        assert_eq!(
+            classify_in(
+                "curl https://api.cloudflare.com/client/v4/zones/z/dns_records",
+                zone
+            ),
+            Risk::None
+        );
+        assert_eq!(
+            classify_in(
+                "aws route53 change-resource-record-sets --hosted-zone-id Z --change-batch file://c.json",
+                zone
+            ),
+            Risk::Irreversible
+        );
     }
 }

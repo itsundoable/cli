@@ -3,7 +3,7 @@
 use crate::config::{DatabaseConfig, DatabaseKind};
 use crate::objects::Objects;
 use crate::store::{self, Layer, Project, Savepoint};
-use crate::{code, custom, data, envfiles, files, infra, pgdump, sqlite};
+use crate::{code, custom, data, dns, envfiles, files, infra, pgdump, sqlite};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,13 @@ pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepo
             let objs = Objects::open(project)?;
             for ic in &project.config.infra {
                 layers.extend(infra::save(project, &objs, ic));
+            }
+        }
+        // DNS zones. A missing token skips the zone with a note.
+        if !project.config.dns.is_empty() {
+            let objs = Objects::open(project)?;
+            for dc in &project.config.dns {
+                layers.extend(dns::save(project, &objs, dc));
             }
         }
         // Custom sources. One that fails or is not approved is left out with a note.
@@ -324,6 +331,15 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     |l| matches!(l, Layer::Infra { tool: t, dir: d, .. } if t == tool && d == dir),
                 );
                 let (name, msg, n) = infra::restore(project, &objs, target, layer, current)?;
+                lines.push((name, msg));
+                notes.extend(n);
+            }
+            Layer::Dns { zone, provider, .. } => {
+                let objs = Objects::open(project)?;
+                let current = safety.layers.iter().find(
+                    |l| matches!(l, Layer::Dns { zone: z, provider: p, .. } if z == zone && p == provider),
+                );
+                let (name, msg, n) = dns::restore(project, &objs, target, layer, current)?;
                 lines.push((name, msg));
                 notes.extend(n);
             }

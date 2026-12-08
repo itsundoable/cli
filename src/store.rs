@@ -107,6 +107,13 @@ pub enum Layer {
         lock: Option<String>,
         resources: Vec<crate::infra::Resource>,
     },
+    /// DNS records of a zone, stored in `.undoable/objects`. Only the count is listed here.
+    Dns {
+        provider: String,
+        zone: String,
+        records: String,
+        count: u64,
+    },
     /// Files git ignores (uploads, data folders), stored as a state tree in `.undoable/objects`.
     Files {
         paths: Vec<String>,
@@ -134,6 +141,7 @@ impl Layer {
             Layer::Infra { tool, dir, .. } => {
                 format!("infra:{}", if dir == "." { tool } else { dir })
             }
+            Layer::Dns { zone, .. } => format!("dns:{zone}"),
             Layer::Files { .. } => "files".into(),
             Layer::Custom { name, .. } => format!("custom:{name}"),
         }
