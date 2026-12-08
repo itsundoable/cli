@@ -3,7 +3,7 @@
 #   git tag v0.2.1 && git push origin v0.2.1
 # Day to day work goes to the dev branch, which only runs CI.
 # Each build is a release asset with a .sha256 next to it. The install scripts on
-# undoable.pages.dev, the npm package and the Homebrew formula all download these.
+# undoable.dev, the npm package and the Homebrew formula all download these.
 name: release
 
 on:
@@ -127,8 +127,8 @@ jobs:
         run: |
           cd dist && ls -la
           notes="Install:
-          - macOS and Linux: \`curl -fsSL https://undoable.pages.dev/install.sh | sh\`
-          - Windows: \`irm https://undoable.pages.dev/install.ps1 | iex\`
+          - macOS and Linux: \`curl -fsSL https://undoable.dev/install.sh | sh\`
+          - Windows: \`irm https://undoable.dev/install.ps1 | iex\`
           - Homebrew: \`brew install itsundoable/tap/undo\`
           - npm: \`npx undo-cli init\`"
           if gh release view "$TAG" >/dev/null 2>&1; then

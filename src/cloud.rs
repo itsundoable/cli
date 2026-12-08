@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const DEFAULT_API: &str = "https://undoable.pages.dev";
+const DEFAULT_API: &str = "https://undoable.dev";
 
 pub fn api() -> String {
     let api = std::env::var("UNDOABLE_API")
@@ -337,10 +337,10 @@ mod tests {
 
     #[test]
     fn tokens_only_over_https() {
-        assert!(is_safe_api("https://undoable.pages.dev"));
+        assert!(is_safe_api("https://undoable.dev"));
         assert!(is_safe_api("http://localhost:8788"));
         assert!(is_safe_api("http://127.0.0.1"));
-        assert!(!is_safe_api("http://undoable.pages.dev"));
+        assert!(!is_safe_api("http://undoable.dev"));
         assert!(!is_safe_api("http://localhost.evil.com"));
         assert!(!is_safe_api("http://localhost@evil.com"));
         assert!(!is_safe_api("ftp://localhost"));

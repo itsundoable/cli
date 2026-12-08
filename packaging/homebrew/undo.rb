@@ -2,7 +2,7 @@
 # itsundoable/homebrew-tap as Formula/undo.rb.
 class Undo < Formula
   desc "Savepoints and undo for your whole app: code, database and env files"
-  homepage "https://undoable.pages.dev"
+  homepage "https://undoable.dev"
   version "@VERSION@"
 
   on_macos do

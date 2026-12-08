@@ -2,7 +2,7 @@
   "name": "undo-cli",
   "version": "0.2.0",
   "description": "Savepoints and undo for your whole app: code, database and env files. Run: npx undo-cli init",
-  "homepage": "https://undoable.pages.dev",
+  "homepage": "https://undoable.dev",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/itsundoable/undo-cli.git"

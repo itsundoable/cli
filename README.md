@@ -16,9 +16,9 @@
 </p>
 
 <p align="center">
-  <a href="https://undoable.pages.dev">Website</a> ·
-  <a href="https://undoable.pages.dev/docs">Docs</a> ·
-  <a href="https://undoable.pages.dev/dashboard">Dashboard</a>
+  <a href="https://undoable.dev">Website</a> ·
+  <a href="https://undoable.dev/docs">Docs</a> ·
+  <a href="https://undoable.dev/dashboard">Dashboard</a>
 </p>
 
 ---
@@ -37,14 +37,14 @@ That is all you need to know.
 ## Install
 
 ```bash
-curl -fsSL https://undoable.pages.dev/install.sh | sh
+curl -fsSL https://undoable.dev/install.sh | sh
 ```
 
 <details>
 <summary>Windows, Homebrew, npm</summary>
 
 ```powershell
-irm https://undoable.pages.dev/install.ps1 | iex
+irm https://undoable.dev/install.ps1 | iex
 ```
 
 ```bash
@@ -114,7 +114,7 @@ Savepoints live on your machine and work offline, no account needed. If the mach
 undo login
 ```
 
-Signs in with GitHub. Savepoints are then encrypted on your machine, copied offsite, and test restored every night. See them at [undoable.pages.dev/dashboard](https://undoable.pages.dev/dashboard). Free up to 2 GB.
+Signs in with GitHub. Savepoints are then encrypted on your machine, copied offsite, and test restored every night. See them at [undoable.dev/dashboard](https://undoable.dev/dashboard). Free up to 2 GB.
 
 ## FAQ
 
