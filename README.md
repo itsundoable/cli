@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>An undo button for your whole app.</b><br>
-  Code, database and env files go back together, in one command.
+  Code, databases, files and env go back together, in one command.
 </p>
 
 <p align="center">
@@ -61,9 +61,9 @@ Builds for macOS, Linux and Windows. From source: `cargo install --path .`
 
 ## How it works
 
-1. **`undo init`** finds your git repo, `.env` files and database, and sets up your agents: hooks, an MCP server and a short note on the rules.
-2. **Before a risky command**, like `DROP TABLE`, a migration or `rm -rf`, a savepoint is made automatically. Commands that cannot be undone, like a force push, wait for you.
-3. **To go back, just ask your agent**: "undo that", "go back to before it broke", in any language. It runs `undo to last`, which puts code, database and env files back to that moment. Rows your users created since are kept.
+1. **`undo init`** finds your git repo, `.env` files, databases, upload folders and Terraform, and sets up your agents: hooks, an MCP server and a short note on the rules.
+2. **Before a risky command**, like `DROP TABLE`, a migration, `FLUSHALL` or `rm -rf`, a savepoint is made automatically. Commands that cannot be undone, like a force push, wait for you.
+3. **To go back, just ask your agent**: "undo that", "go back to before it broke", in any language. It runs `undo to last`, which puts everything back to that moment. Rows your users created since are kept.
 
 Going back is itself undoable. Your branches and commits are never touched.
 
@@ -72,9 +72,25 @@ Going back is itself undoable. Your branches and commits are never touched.
 | | |
 |---|---|
 | **Code** | every file in the folder, except what `.gitignore` skips |
-| **Database** | Postgres, MySQL and SQLite, including Supabase, Neon and PlanetScale |
+| **Databases** | Postgres, MySQL, SQLite, Redis and MongoDB, including Supabase, Neon and PlanetScale |
+| **Files** | folders git ignores, like `uploads/` and `storage/` |
 | **Env files** | `.env` and friends, values never printed |
-| **Infra** | Terraform, OpenTofu and Pulumi state, never printed. Never applies anything: if real resources changed, `undo to` tells you to run `terraform plan` |
+| **Infra** | Terraform, OpenTofu and Pulumi state. Never applies anything: if real resources changed, `undo to` tells you to run `terraform plan` |
+| **Anything else** | Firestore, S3, a search index: give a command to export it and one to import it |
+
+`undo scan` lists data your app uses that is not protected yet.
+
+### Anything else
+
+```toml
+[[custom]]
+name = "search"
+save = "elasticdump --input=$ES_URL/items --output={dir}/items.json"
+restore = "elasticdump --input={dir}/items.json --output=$ES_URL/items"
+env = ["ES_URL"]
+```
+
+Or ask your agent to add it. Secrets stay in `.env`. Commands that arrive any other way, like in a pulled commit, only run after you approve them with `undo approve`.
 
 ## Commands
 
@@ -85,6 +101,7 @@ undo diff                   # what changed since the last one
 undo to <id>                # go back to any savepoint
 undo run <command>          # save, then run
 undo status                 # what is protected here
+undo scan                   # what is not protected yet
 ```
 
 Run `undo --help` for the rest.

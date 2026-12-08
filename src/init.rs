@@ -165,6 +165,8 @@ pub fn run(force: bool) -> Result<()> {
         },
         database,
         infra: crate::infra::detect(&root),
+        // Custom sources cannot be detected, so `init --force` keeps the ones already there.
+        custom: Config::load(&root).map(|c| c.custom).unwrap_or_default(),
     };
     std::fs::write(root.join(CONFIG_FILE), config.render())?;
     crate::store::private_dir(&root.join(DATA_DIR))?;

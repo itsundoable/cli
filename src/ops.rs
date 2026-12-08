@@ -3,7 +3,7 @@
 use crate::config::{DatabaseConfig, DatabaseKind};
 use crate::objects::Objects;
 use crate::store::{self, Layer, Project, Savepoint};
-use crate::{code, data, envfiles, files, infra, pgdump, sqlite};
+use crate::{code, custom, data, envfiles, files, infra, pgdump, sqlite};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,11 @@ pub fn save(project: &Project, message: &str, automatic: bool) -> Result<(Savepo
             for ic in &project.config.infra {
                 layers.extend(infra::save(project, &objs, ic));
             }
+        }
+        // Custom sources. One that fails or is not approved is left out with a note.
+        if !project.config.custom.is_empty() {
+            let objs = Objects::open(project)?;
+            layers.extend(custom::save(project, &objs));
         }
         Ok(layers)
     })();
@@ -196,6 +201,14 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                 lines.push(("files".into(), msg));
                 notes.extend(n);
             }
+            Layer::Custom { name, .. } => match custom::go_to(project, layer, &safety) {
+                Ok((msg, n)) => {
+                    lines.push((format!("custom {name}"), msg));
+                    notes.extend(n);
+                }
+                // The rest has gone back already; say what failed instead of stopping half way.
+                Err(e) => notes.push(format!("custom {name} did not go back: {e:#}")),
+            },
             Layer::Data {
                 name,
                 schema,

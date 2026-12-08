@@ -114,6 +114,13 @@ pub enum Layer {
         files: u64,
         bytes: u64,
     },
+    /// A custom source's export folder, stored like the files layer.
+    Custom {
+        name: String,
+        root: String,
+        files: u64,
+        bytes: u64,
+    },
 }
 
 impl Layer {
@@ -128,6 +135,7 @@ impl Layer {
                 format!("infra:{}", if dir == "." { tool } else { dir })
             }
             Layer::Files { .. } => "files".into(),
+            Layer::Custom { name, .. } => format!("custom:{name}"),
         }
     }
 }

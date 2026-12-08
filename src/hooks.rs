@@ -16,6 +16,7 @@ This project has Undoable: savepoints of the code, database and env files.
 - If you broke something, go back the same way and say so.
 - Going back is itself undoable: the output names the savepoint to return to.
 - `undo diff` shows what changed since the last savepoint.
+- If `undo status` lists data that is not protected yet, offer to protect it. For data without a driver, add a custom source (the `undo_add_source` tool, or `[[custom]]` in undoable.toml): a command that exports into {dir} and one that imports from it. Never write secret values into commands or undoable.toml; use $VARIABLES from .env.
 - If the `undo_*` tools are there, use them instead of the shell.
 - Never delete the `.undoable` folder.
 ";

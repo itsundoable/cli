@@ -3,6 +3,7 @@
 mod cloud;
 mod code;
 mod config;
+mod custom;
 mod data;
 mod envfiles;
 mod files;
@@ -15,6 +16,7 @@ mod objects;
 mod offsite;
 mod ops;
 mod pgdump;
+mod scan;
 mod schedule;
 mod sqlite;
 mod store;
@@ -124,6 +126,10 @@ enum Command {
     },
     /// Set up the agents again: hooks, MCP server and instructions
     Hooks,
+    /// Approve the commands of custom sources in undoable.toml, so they run on this machine
+    Approve,
+    /// Find data this project uses that savepoints do not hold yet
+    Scan,
     /// MCP server for coding agents, over stdin and stdout
     Mcp {
         /// The project folder (default: the current one)
@@ -280,6 +286,11 @@ fn run(command: Command) -> Result<i32> {
             _ => offsite::key_show().map(|_| 0),
         },
         Command::Hooks => hooks::install(&Project::find()?.root).map(|_| 0),
+        Command::Approve => custom::approve_cmd(&Project::find()?),
+        Command::Scan => {
+            print!("{}", scan::text(&Project::find()?));
+            Ok(0)
+        }
         Command::Mcp { dir } => mcp::run(dir),
         Command::Guard {
             agent,
@@ -534,6 +545,14 @@ fn diff_text(project: &Project, wanted: &str) -> Result<String> {
                     out.push_str(&infra::changes_text(&changes));
                 }
             }
+            Layer::Custom { name, .. } => {
+                say!(
+                    out,
+                    "\n{} {name} {}",
+                    ui::bold("custom"),
+                    ui::dim("(compared when going back)")
+                );
+            }
             Layer::Files { .. } => {
                 let changes = files::diff(project, layer)?;
                 if changes.is_empty() {
@@ -631,7 +650,23 @@ fn status_text() -> Result<String> {
         say!(out, "  db {:<6} {what}", db.name);
     }
     for i in &c.infra {
-        println!("  infra     {} {}", i.tool.bin(), i.dir);
+        say!(out, "  infra     {} {}", i.tool.bin(), i.dir);
+    }
+    for src in &c.custom {
+        say!(
+            out,
+            "  custom    {}{}",
+            src.name,
+            if custom::is_approved(&project, src) {
+                String::new()
+            } else {
+                ui::warn(" (not approved yet: run `undo approve`)")
+            }
+        );
+    }
+    let missing = scan::findings(&project);
+    if !missing.is_empty() {
+        say!(out, "\n{}", scan::text(&project).trim_end());
     }
     let all = store::list(&project)?;
     match all.iter().rev().find(|s| !s.automatic) {

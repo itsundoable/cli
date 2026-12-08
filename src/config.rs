@@ -22,6 +22,9 @@ pub struct Config {
     pub infra: Vec<crate::infra::InfraConfig>,
     #[serde(default)]
     pub files: FilesConfig,
+    /// Data undoable has no driver for: how to export it into a folder and import it back.
+    #[serde(default)]
+    pub custom: Vec<crate::custom::CustomSource>,
 }
 
 /// Folders and files git ignores but the app needs, such as uploads. Relative to the root.
@@ -169,6 +172,12 @@ impl Config {
             "sync = {}\noffsite = {}\n",
             self.cloud.sync, self.cloud.offsite
         );
+        for c in &self.custom {
+            s += &crate::custom::toml_block(c);
+        }
+        if self.custom.is_empty() {
+            s += "\n# Data undoable has no driver for (Firestore, S3, a search index): export it into\n# {dir} and import it back. Secrets stay in .env; list their names in env.\n# [[custom]]\n# name = \"search\"\n# save = \"elasticdump --input=$ES_URL/items --output={dir}/items.json\"\n# restore = \"elasticdump --input={dir}/items.json --output=$ES_URL/items\"\n# env = [\"ES_URL\"]\n";
+        }
         if self.database.is_empty() {
             s += "\n# Add a database:\n# [[database]]\n# name = \"app\"\n# kind = \"sqlite\"      # or \"postgres\" / \"mysql\" / \"redis\" / \"mongodb\" with url = \"env:DATABASE_URL\"\n# path = \"data/app.db\"\n";
         }

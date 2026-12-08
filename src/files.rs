@@ -486,6 +486,48 @@ pub fn capture(project: &Project, objs: &Objects, paths: &[String]) -> Result<Sn
     })
 }
 
+/// A whole folder on its own (a custom source's export), without the stat cache.
+pub fn capture_dir(objs: &Objects, dir: &Path) -> Result<Snapshot> {
+    let mut w = Walk {
+        root: dir,
+        objs,
+        owned: HashSet::new(),
+        old: HashMap::new(),
+        new: HashMap::new(),
+        fresh: 0,
+        entries: vec![],
+        files: 0,
+        bytes: 0,
+    };
+    let mut names: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .collect();
+    names.sort();
+    for n in names {
+        w.visit(Path::new(&n))?;
+    }
+    let (root, _) = tree::build(objs, std::mem::take(&mut w.entries))?;
+    Ok(Snapshot {
+        root,
+        files: w.files,
+        bytes: w.bytes,
+    })
+}
+
+/// Writes a stored folder out into `dir`, which should be empty.
+pub fn materialize(objs: &Objects, root: &str, dir: &Path) -> Result<()> {
+    tree::for_each(objs, root, &mut |k, v| {
+        if !safe_key(k) {
+            bail!("a stored path leads outside the folder");
+        }
+        let dest = dir.join(rel_of(k));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_entry(objs, &dest, &decode(v)?, None)
+    })
+}
+
 pub fn save(project: &Project) -> Result<Layer> {
     let objs = Objects::open(project)?;
     let paths: Vec<String> = project
@@ -765,10 +807,13 @@ pub fn verify(project: &Project, layer: &Layer) -> Result<String> {
     else {
         bail!("not a files layer");
     };
-    let objs = Objects::open(project)?;
+    verify_tree(&Objects::open(project)?, root, *files, *bytes)
+}
+
+pub fn verify_tree(objs: &Objects, root: &str, files: u64, bytes: u64) -> Result<String> {
     let (mut n, mut total) = (0u64, 0u64);
     let mut checked: HashMap<String, u64> = HashMap::new();
-    tree::for_each(&objs, root, &mut |k, v| {
+    tree::for_each(objs, root, &mut |k, v| {
         if let Entry::File { size, chunks, .. } = decode(v)? {
             let mut got = 0u64;
             for h in &chunks {
@@ -792,7 +837,7 @@ pub fn verify(project: &Project, layer: &Layer) -> Result<String> {
         }
         Ok(())
     })?;
-    if n != *files || total != *bytes {
+    if n != files || total != bytes {
         bail!("{n} files, expected {files}");
     }
     Ok(format!(

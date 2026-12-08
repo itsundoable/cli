@@ -269,7 +269,7 @@ fn entries_of(project: &Project, id: &str) -> Result<Vec<(String, Vec<u8>)>> {
         }
     }
     for l in &sp.layers {
-        if let Layer::Files { root, .. } = l {
+        if let Layer::Files { root, .. } | Layer::Custom { root, .. } = l {
             let objs = crate::objects::Objects::open(project)?;
             for h in crate::files::objects_of(&objs, root)? {
                 if needed.insert(h.clone()) {

@@ -68,9 +68,27 @@ fn tools() -> Value {
         {
             "name": "undo_status",
             "title": "What is protected",
-            "description": "Show what Undoable protects in this project (code, env files, databases) and the last savepoint.",
+            "description": "Show what Undoable protects in this project (code, env files, databases) and the last savepoint. It also lists data the project uses that is NOT protected yet; offer the user to protect it (undo_add_source for data without a driver).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "undo_add_source",
+            "title": "Protect more data",
+            "description": "Make savepoints also hold data Undoable has no driver for (Firestore, S3, a search index, an internal API): give a command that exports it into {dir} and one that imports it back from {dir}. Undoable runs the export once to test it, then adds it to undoable.toml. Use it when undo_status lists unprotected data, with the user's OK. Never put secret values in a command: use $VARIABLE and list its name in env; values are read from .env when the command runs. Command output is never shown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short lowercase name, e.g. \"firestore\"" },
+                    "save": { "type": "string", "description": "Shell command that writes the data into {dir}, e.g. \"elasticdump --input=$ES_URL/items --output={dir}/items.json\"" },
+                    "restore": { "type": "string", "description": "Shell command that puts the data back from {dir}" },
+                    "check": { "type": "string", "description": "Optional command that exits 0 when {dir} holds a good export" },
+                    "env": { "type": "array", "items": { "type": "string" }, "description": "Names of env variables the commands use, e.g. [\"ES_URL\"]" },
+                    "timeout": { "type": "integer", "description": "Seconds before a command is stopped (default 600)" }
+                },
+                "required": ["name", "save", "restore"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
         }
     ])
 }
@@ -174,8 +192,36 @@ fn call(name: &str, args: &Value) -> Option<Result<String>> {
             args.get("exact").and_then(Value::as_bool).unwrap_or(false),
         ),
         "undo_status" => crate::status_text(),
+        "undo_add_source" => add_source(args),
         _ => return None,
     })
+}
+
+fn add_source(args: &Value) -> Result<String> {
+    let project = Project::find()?;
+    let need = |k: &str| {
+        text_arg(args, k)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("{k} is required"))
+    };
+    let src = crate::custom::CustomSource {
+        name: need("name")?,
+        save: need("save")?,
+        restore: need("restore")?,
+        check: text_arg(args, "check").map(str::to_string),
+        env: args
+            .get("env")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        timeout: args.get("timeout").and_then(Value::as_u64),
+    };
+    crate::custom::add(&project, src)
 }
 
 fn labels(layers: &[Layer]) -> String {

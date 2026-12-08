@@ -770,7 +770,8 @@ fn mcp_server_saves_lists_and_goes_back() {
             "undo_list",
             "undo_diff",
             "undo_to",
-            "undo_status"
+            "undo_status",
+            "undo_add_source"
         ]
     );
     let saved = text(&replies[2]);
@@ -1058,4 +1059,111 @@ fn mongodb_goes_back_and_keeps_new_documents() {
     );
     ok(d, &["verify"]);
     js("db.dropDatabase()");
+}
+
+/// A store undoable has no driver for, played by a folder outside git.
+#[cfg(unix)]
+#[test]
+fn custom_sources_save_go_back_and_need_approval() {
+    use serde_json::json;
+    let tmp = app();
+    let d = tmp.path();
+    std::fs::write(d.join(".gitignore"), ".env\ndata/\nstore/\n").unwrap();
+    std::fs::write(
+        d.join(".env"),
+        "STRIPE_KEY=sk_old\nSTORE_TOKEN=tok_9f8e7d6c5b\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("store/items")).unwrap();
+    std::fs::write(d.join("store/items/1.json"), "{\"v\":1}").unwrap();
+    ok(d, &["init"]);
+    let save = "test ${#STORE_TOKEN} -eq 14 && cp -R store/. {dir}/";
+    let restore = "rm -rf store && mkdir store && cp -R {dir}/. store/";
+
+    // Secret values in a command are refused; a failing export adds nothing and hides the token.
+    let replies = mcp(
+        d,
+        &[
+            call(
+                1,
+                "undo_add_source",
+                json!({"name": "store", "save": "cp -R store/. {dir}/ # tok_9f8e7d6c5b", "restore": restore}),
+            ),
+            call(
+                2,
+                "undo_add_source",
+                json!({"name": "store", "save": "echo bad \"$STORE_TOKEN\" >&2; exit 3 # {dir}", "restore": restore, "env": ["STORE_TOKEN"]}),
+            ),
+            call(
+                3,
+                "undo_add_source",
+                json!({"name": "store", "save": save, "restore": restore, "env": ["STORE_TOKEN"]}),
+            ),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["isError"], true);
+    let failed = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        failed.contains("exit 3") && failed.contains("***"),
+        "{failed}"
+    );
+    assert!(!failed.contains("tok_9f8e7d6c5b"), "{failed}");
+    let added = text(&replies[2]);
+    assert!(added.contains("Test export: 1 file"), "{added}");
+    let toml = std::fs::read_to_string(d.join("undoable.toml")).unwrap();
+    assert_eq!(toml.lines().filter(|l| *l == "[[custom]]").count(), 1, "{toml}");
+    assert!(!toml.contains("tok_9f8e7d6c5b"));
+
+    // Saved with the rest, and back after the "agent" wipes it.
+    let out = ok(d, &["save", "before cleanup"]);
+    assert!(out.contains("custom:store"), "{out}");
+    std::fs::remove_dir_all(d.join("store")).unwrap();
+    std::fs::create_dir_all(d.join("store")).unwrap();
+    std::fs::write(d.join("store/junk"), "x").unwrap();
+    let back = ok(d, &["to", "last"]);
+    assert!(back.contains("custom store"), "{back}");
+    assert_eq!(
+        std::fs::read_to_string(d.join("store/items/1.json")).unwrap(),
+        "{\"v\":1}"
+    );
+    assert!(!d.join("store/junk").exists());
+    assert!(ok(d, &["verify"]).contains("every chunk intact"));
+
+    // A changed command (say, from a pulled commit) does not run until approved, in a terminal.
+    std::fs::write(
+        d.join("undoable.toml"),
+        std::fs::read_to_string(d.join("undoable.toml"))
+            .unwrap()
+            .replace("rm -rf store", "rm -rf store ; touch pwned"),
+    )
+    .unwrap();
+    let out = undo(d, &["save", "after edit"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("undo approve"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("custom:store"));
+    ok(d, &["to", "last"]);
+    assert!(!d.join("pwned").exists());
+    let out = undo(d, &["approve"]);
+    assert!(!out.status.success(), "approve needs a terminal");
+    assert!(ok(d, &["status"]).contains("not approved yet"));
+}
+
+#[test]
+fn scan_lists_data_that_is_not_protected() {
+    let tmp = app();
+    let d = tmp.path();
+    std::fs::write(
+        d.join("package.json"),
+        r#"{"dependencies":{"firebase-admin":"^12","ioredis":"^5","next":"15"}}"#,
+    )
+    .unwrap();
+    ok(d, &["init"]);
+    let out = ok(d, &["scan"]);
+    assert!(
+        out.contains("firestore") && out.contains("firebase-admin in package.json"),
+        "{out}"
+    );
+    assert!(out.contains("redis") && out.contains("ioredis"), "{out}");
+    assert!(!out.contains("next"), "{out}");
+    assert!(ok(d, &["status"]).contains("Not protected yet"));
 }
