@@ -1,6 +1,6 @@
 [package]
 name = "undoable"
-version = "0.0.6"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Savepoints and undo for your whole app: code, database and env files."

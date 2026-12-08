@@ -1,14 +1,13 @@
-# Builds `undo` for every platform and publishes it. To release, bump `version` in Cargo.toml
-# and push to main: this workflow sees a version without a tag, builds it, and creates the tag
-# and the GitHub Release itself. Pushing a v* tag by hand works too.
+# Builds `undo` for every platform and publishes it: GitHub Release, Homebrew and npm.
+# Releases happen only on purpose. On main, bump `version` in Cargo.toml, then tag and push:
+#   git tag v0.2.1 && git push origin v0.2.1
+# Day to day work goes to the dev branch, which only runs CI.
 # Each build is a release asset with a .sha256 next to it. The install scripts on
 # undoable.pages.dev, the npm package and the Homebrew formula all download these.
 name: release
 
 on:
   push:
-    branches: [main]
-    paths: [Cargo.toml, .github/workflows/release.yml]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -50,8 +49,6 @@ jobs:
           go=true
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             sha=$(git rev-list -n1 "$tag")
-            # A plain push to main for a version that is already released: nothing to do.
-            if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF_TYPE}" = branch ]; then go=false; fi
           else
             sha="${GITHUB_SHA}"
           fi
