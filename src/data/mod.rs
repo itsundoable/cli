@@ -85,7 +85,7 @@ pub fn decode(mut d: &[u8]) -> Result<Vec<Val>> {
             }
             let (a, b) = d.split_at(8);
             *d = b;
-            Ok(a.try_into().unwrap())
+            Ok(a.try_into().expect("split_at(8) gives 8 bytes"))
         };
         out.push(match tag {
             0 => Val::Null,

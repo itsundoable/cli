@@ -44,3 +44,17 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Checked in CI with `cargo clippy --all-targets -- -D warnings`, on top of clippy's defaults.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# A panic in the middle of an undo leaves a half restored app. Say why it cannot fail
+# (`expect`), or handle the error.
+unwrap_used = "warn"
+# `&s[..4]` panics inside a multi byte character; use `get`, `split_at_checked` or bytes.
+string_slice = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

@@ -35,7 +35,11 @@ fn write(text: &str) -> Result<()> {
         .arg("-")
         .stdin(Stdio::piped())
         .spawn()?;
-    child.stdin.take().unwrap().write_all(text.as_bytes())?;
+    child
+        .stdin
+        .take()
+        .context("crontab has no stdin")?
+        .write_all(text.as_bytes())?;
     if !child.wait()?.success() {
         bail!("crontab refused the new schedule");
     }

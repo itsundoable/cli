@@ -6,7 +6,7 @@
 //! skips every subtree whose hash is the same on both sides.
 
 use crate::objects::Objects;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 
 const LEAF_MASK: u64 = 63; // about 64 entries per leaf
@@ -205,14 +205,9 @@ impl<'a> Builder<'a> {
 }
 
 fn unhex32(h: &str) -> Result<[u8; 32]> {
-    let mut out = [0u8; 32];
-    if h.len() != 64 {
-        bail!("bad hash");
-    }
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)?;
-    }
-    Ok(out)
+    crate::offsite::unhex(h)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .context("bad hash")
 }
 
 /// Builds a tree from entries in any order.

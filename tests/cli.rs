@@ -1,5 +1,7 @@
 //! End to end tests: run the real `undo` binary against throwaway projects.
 
+#![allow(clippy::unwrap_used)]
+
 use rusqlite::Connection;
 use std::path::Path;
 use std::process::{Command, Output};

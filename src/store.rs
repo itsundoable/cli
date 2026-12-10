@@ -211,7 +211,7 @@ pub fn new_id(project: &Project) -> String {
     x ^= x >> 33;
     let hex = format!("{x:016x}");
     for len in 4..=16 {
-        let id = format!("sp_{}", &hex[..len]);
+        let id = format!("sp_{}", hex.get(..len).unwrap_or(&hex));
         if !project.savepoint_dir(&id).exists()
             && !project
                 .savepoints_dir()

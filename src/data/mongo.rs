@@ -134,10 +134,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>> {
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16))
-        .collect::<Result<_, _>>()
-        .context("the stored schema is damaged")
+    crate::offsite::unhex(s).context("the stored schema is damaged")
 }
 
 pub struct Wire {
@@ -174,8 +171,8 @@ impl Wire {
 
         let mut head = [0u8; 16];
         self.io.read_exact(&mut head)?;
-        let len = i32::from_le_bytes(head[..4].try_into().unwrap());
-        let op = i32::from_le_bytes(head[12..16].try_into().unwrap());
+        let len = i32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
+        let op = i32::from_le_bytes(head[12..16].try_into().expect("4 bytes"));
         if !(21..=64 << 20).contains(&len) || op != 2013 {
             bail!("the server did not answer like MongoDB");
         }

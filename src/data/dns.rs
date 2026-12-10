@@ -16,7 +16,9 @@ fn servers() -> Vec<IpAddr> {
         .filter_map(|ip| ip.trim().split('%').next()?.parse().ok())
         .collect();
     // No resolv.conf (Windows), or nothing usable in it.
-    out.extend(["1.1.1.1", "8.8.8.8"].map(|ip| ip.parse::<IpAddr>().unwrap()));
+    out.extend(
+        ["1.1.1.1", "8.8.8.8"].map(|ip| ip.parse::<IpAddr>().expect("a valid literal address")),
+    );
     out
 }
 

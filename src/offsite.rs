@@ -31,14 +31,16 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
+/// Hex back to bytes. None for an odd length or anything that is not a hex digit, so a damaged
+/// key file or hash is an error instead of a panic.
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let s = s.trim().as_bytes();
     if !s.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    s.chunks(2)
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
         .collect()
 }
 
@@ -50,10 +52,9 @@ fn key_path() -> Result<PathBuf> {
 pub fn key() -> Result<[u8; 32]> {
     let path = key_path()?;
     if let Ok(text) = fs::read_to_string(&path) {
-        let bytes = unhex(&text)
-            .filter(|b| b.len() == 32)
-            .context("the key file is damaged")?;
-        return Ok(bytes.try_into().unwrap());
+        return unhex(&text)
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .context("the key file is damaged");
     }
     let mut k = [0u8; 32];
     getrandom::getrandom(&mut k).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
@@ -195,7 +196,11 @@ pub fn unpack(mut data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(a.to_vec())
     };
     while !data.is_empty() {
-        let n = u32::from_le_bytes(take(4, &mut data)?.try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(
+            take(4, &mut data)?
+                .try_into()
+                .expect("take(4) gives 4 bytes"),
+        ) as usize;
         let path = String::from_utf8(take(n, &mut data)?)?;
         if path.starts_with('/')
             || path.contains(['\\', ':', '\0'])
@@ -205,7 +210,11 @@ pub fn unpack(mut data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         {
             bail!("the backup has an unsafe path: {path}");
         }
-        let n = u64::from_le_bytes(take(8, &mut data)?.try_into().unwrap());
+        let n = u64::from_le_bytes(
+            take(8, &mut data)?
+                .try_into()
+                .expect("take(8) gives 8 bytes"),
+        );
         let n = usize::try_from(n).context("the backup is damaged")?;
         out.push((path, take(n, &mut data)?));
     }
@@ -370,7 +379,7 @@ pub fn backup(project: &Project, quiet: bool) -> Result<usize> {
         return Ok(0);
     };
     let lock = project.data_dir().join("offsite").join(".lock");
-    fs::create_dir_all(lock.parent().unwrap())?;
+    fs::create_dir_all(lock.parent().expect("the lock is in a folder"))?;
     if let Ok(meta) = fs::metadata(&lock)
         && meta
             .modified()
@@ -497,7 +506,7 @@ fn install(project: &Project, id: &str, plain: &[u8]) -> Result<()> {
             continue;
         }
         let dest = partial.join(path);
-        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::create_dir_all(dest.parent().context("unsafe path in the backup")?)?;
         fs::write(&dest, bytes)?;
     }
     let sp = store::load_from(&partial.join("savepoint.json"))?;

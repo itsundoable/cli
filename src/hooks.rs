@@ -81,7 +81,9 @@ fn push(list: &mut Value, entry: Value) {
     if !list.is_array() {
         *list = json!([]);
     }
-    list.as_array_mut().unwrap().push(entry);
+    list.as_array_mut()
+        .expect("made an array above")
+        .push(entry);
 }
 
 /// Adds our entry to a hook list, or brings an older one (found by `needle`) up to date.
@@ -89,7 +91,7 @@ fn ensure_entry(list: &mut Value, needle: &str, want: Value) -> bool {
     if !list.is_array() {
         *list = json!([]);
     }
-    let arr = list.as_array_mut().unwrap();
+    let arr = list.as_array_mut().expect("made an array above");
     match arr.iter_mut().find(|e| e.to_string().contains(needle)) {
         Some(e) if *e == want => false,
         Some(e) => {
@@ -226,7 +228,10 @@ fn marked_block(path: &Path) -> Result<bool> {
     let block = format!("{MARK_START}\n## Undoable\n\n{RULES}{MARK_END}");
     let new = match (text.find(MARK_START), text.find(MARK_END)) {
         (Some(s), Some(e)) if e > s => {
-            format!("{}{block}{}", &text[..s], &text[e + MARK_END.len()..])
+            // s and e come from find(), so they sit on character boundaries.
+            #[allow(clippy::string_slice)]
+            let (head, tail) = (&text[..s], &text[e + MARK_END.len()..]);
+            format!("{head}{block}{tail}")
         }
         _ if text.trim().is_empty() => format!("{block}\n"),
         _ => format!("{}\n\n{block}\n", text.trim_end()),

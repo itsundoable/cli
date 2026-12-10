@@ -129,11 +129,10 @@ pub fn login(open: bool) -> Result<()> {
         .into_json()?;
     println!(
         "Your code: {}",
-        ui::bold(&format!(
-            "{} {}",
-            &start.user_code[..4],
-            &start.user_code[4..]
-        ))
+        ui::bold(&match start.user_code.split_at_checked(4) {
+            Some((a, b)) if !b.is_empty() => format!("{a} {b}"),
+            _ => start.user_code.clone(),
+        })
     );
     println!("Approve it at {}", start.verify_url);
     if open {

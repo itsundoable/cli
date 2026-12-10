@@ -908,7 +908,7 @@ pub const AUTO_LIMIT: u64 = 2 << 30;
 
 /// Folders bound into containers in a compose file, like `- ./uploads:/app/uploads`.
 fn compose_mounts(root: &Path) -> Vec<String> {
-    let re = regex_lite::Regex::new(r#"^\s*-\s*["']?\./([^:"'\s]+):/"#).unwrap();
+    let re = regex_lite::Regex::new(r#"^\s*-\s*["']?\./([^:"'\s]+):/"#).expect("a valid regex");
     let mut out = vec![];
     for f in [
         "docker-compose.yml",

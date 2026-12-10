@@ -93,7 +93,7 @@ pub struct Elem<'a> {
 fn i32_at(d: &[u8], at: usize) -> Result<usize> {
     match d.get(at..at + 4) {
         Some(b) => {
-            let n = i32::from_le_bytes(b.try_into().unwrap());
+            let n = i32::from_le_bytes(b.try_into().expect("get(at..at + 4) is 4 bytes"));
             if n < 0 {
                 bail!("damaged BSON");
             }

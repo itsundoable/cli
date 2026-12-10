@@ -1,6 +1,8 @@
 //! End to end tests for the infra layer with real Terraform. Only the built in `terraform_data`
 //! resource is used, so nothing is downloaded. Skipped when terraform is not on PATH.
 
+#![allow(clippy::unwrap_used)]
+
 use std::path::Path;
 use std::process::{Command, Output};
 

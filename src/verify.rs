@@ -24,7 +24,7 @@ fn check(project: &Project, sp: &Savepoint) -> Vec<(String, Result<String>)> {
                 if !o.status.success() {
                     bail!(
                         "commit {} is missing from git",
-                        &commit[..commit.len().min(10)]
+                        commit.get(..10).unwrap_or(commit)
                     );
                 }
                 let n = String::from_utf8_lossy(&o.stdout).lines().count();

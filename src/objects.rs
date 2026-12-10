@@ -32,7 +32,10 @@ impl Objects {
     }
 
     fn path(&self, h: &str) -> PathBuf {
-        self.dir.join(&h[..2]).join(&h[2..])
+        match h.split_at_checked(2) {
+            Some((dir, file)) => self.dir.join(dir).join(file),
+            None => self.dir.join(h),
+        }
     }
 
     pub fn has(&self, h: &str) -> bool {
@@ -60,7 +63,7 @@ impl Objects {
         if dest.is_file() {
             return Ok(());
         }
-        std::fs::create_dir_all(dest.parent().unwrap())?;
+        std::fs::create_dir_all(dest.parent().expect("objects live in a folder"))?;
         let mut r = [0u8; 6];
         getrandom::getrandom(&mut r).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let tmp = dest.with_extension(format!("tmp{}", crate::offsite::hex(&r)));
@@ -74,7 +77,8 @@ impl Objects {
         if !valid(h) {
             bail!("bad object name");
         }
-        std::fs::read(self.path(h)).with_context(|| format!("object {} is missing", &h[..12]))
+        std::fs::read(self.path(h))
+            .with_context(|| format!("object {} is missing", h.get(..12).unwrap_or(h)))
     }
 
     /// Reads an object back and checks it still matches its hash.
@@ -84,9 +88,9 @@ impl Objects {
         flate2::read::DeflateDecoder::new(&raw[..])
             .take(1 << 30)
             .read_to_end(&mut out)
-            .with_context(|| format!("object {} is damaged", &h[..12]))?;
+            .with_context(|| format!("object {} is damaged", h.get(..12).unwrap_or(h)))?;
         if hash(&out) != h {
-            bail!("object {} is damaged", &h[..12]);
+            bail!("object {} is damaged", h.get(..12).unwrap_or(h));
         }
         Ok(out)
     }
