@@ -946,24 +946,27 @@ fn redis_goes_back_and_keeps_new_keys() {
     cli(&["SADD", "tags", "x", "y"]);
     cli(&["SET", "session", "s1", "EX", "1000"]);
     cli(&["SET", "old", "gone soon"]);
+    cli(&["SET", "cart:42", "old cart"]);
 
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     std::fs::write(d.join(".env"), format!("REDIS_URL={url}\n")).unwrap();
     let out = ok(d, &["init"]);
     assert!(out.contains("redis from REDIS_URL"), "{out}");
-    cli(&["DEL", "old"]);
+    cli(&["DEL", "old", "cart:42"]);
     let out = ok(d, &["save", "before cleanup"]);
     let id = out.split_whitespace().nth(1).unwrap().to_string();
 
-    // The agent empties the cache, a user signs up after it, and an old key comes back.
+    // The agent empties the cache, a user signs up after it, an old key comes back exactly as
+    // it was before the savepoint, and a deleted cart id is used again for a new cart.
     cli(&["FLUSHDB"]);
     cli(&["SET", "a", "999"]);
     cli(&["HSET", "user:2", "email", "b@x"]);
-    cli(&["SET", "old", "back"]);
+    cli(&["SET", "old", "gone soon"]);
+    cli(&["SET", "cart:42", "new cart"]);
 
     let out = ok(d, &["to", &id]);
-    assert!(out.contains("1 new kept"), "{out}");
+    assert!(out.contains("2 new kept"), "{out}");
     assert_eq!(cli(&["GET", "a"]), "1");
     assert_eq!(cli(&["HGET", "user:1", "plan"]), "pro");
     assert_eq!(cli(&["LRANGE", "queue", "0", "-1"]), "j1\nj2");
@@ -971,14 +974,17 @@ fn redis_goes_back_and_keeps_new_keys() {
     let ttl: i64 = cli(&["TTL", "session"]).parse().unwrap();
     assert!((900..=1000).contains(&ttl), "{ttl}");
     assert_eq!(cli(&["HGET", "user:2", "email"]), "b@x");
+    // Back exactly as it was before the savepoint: not new, so it goes again.
     assert_eq!(cli(&["EXISTS", "old"]), "0");
+    // A key used again with other data is new, and stays.
+    assert_eq!(cli(&["GET", "cart:42"]), "new cart");
 
     // Changed my mind: back to the broken state.
     let out = ok(d, &["to", &safety_of(&out)]);
     assert!(out.contains("keys back"), "{out}");
     assert_eq!(cli(&["GET", "a"]), "999");
     assert_eq!(cli(&["EXISTS", "user:1"]), "0");
-    assert_eq!(cli(&["GET", "old"]), "back");
+    assert_eq!(cli(&["GET", "old"]), "gone soon");
 
     let out = ok(d, &["to", &id, "--exact"]);
     assert!(!out.contains("new kept"), "{out}");

@@ -17,8 +17,56 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
+      # Extra lints (unwrap, string slicing, unsafe) are set in Cargo.toml under [lints].
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # The database tests skip themselves without a server. Here they get real ones.
+  databases:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pw
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: pw
+          MYSQL_DATABASE: undoable_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -ppw" --health-interval 2s --health-timeout 5s --health-retries 60
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      UNDOABLE_TEST_PG: postgres://postgres:pw@127.0.0.1:5432/
+      UNDOABLE_TEST_MYSQL: mysql://root:pw@127.0.0.1:3306/undoable_test
+      UNDOABLE_TEST_REDIS: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client redis-tools
+      - run: cargo test --test cli -- postgres mysql redis
+
+  # No Python in the repository today; ruff keeps any helper script that gets added clean.
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/ruff-action@v3
+        with:
+          args: check
+      - uses: astral-sh/ruff-action@v3
+        with:
+          args: format --check
 
   windows:
     runs-on: windows-latest
