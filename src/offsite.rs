@@ -48,19 +48,62 @@ fn key_path() -> Result<PathBuf> {
     Ok(cloud::config_dir()?.join("key"))
 }
 
-/// The encryption key, made on first use. Lose it and the offsite copies cannot be read.
+/// The encryption key, made on first use. Lose it and the offsite copies cannot be read, so it
+/// is only ever made when there is no key file at all: a file that cannot be read is an error,
+/// never a reason to write a new key over it, and two processes making it at once agree on one.
 pub fn key() -> Result<[u8; 32]> {
-    let path = key_path()?;
-    if let Ok(text) = fs::read_to_string(&path) {
-        return unhex(&text)
+    key_at(&key_path()?)
+}
+
+fn key_at(path: &Path) -> Result<[u8; 32]> {
+    let parse = |text: &str| {
+        unhex(text)
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
-            .context("the key file is damaged");
+            .with_context(|| format!("the key file {} is damaged", path.display()))
+    };
+    match fs::read_to_string(path) {
+        Ok(text) => return parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("could not read the key file {}", path.display()));
+        }
     }
     let mut k = [0u8; 32];
     getrandom::getrandom(&mut k).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     store::private_dir(path.parent().context("no config folder")?)?;
-    store::write_file(&path, hex(&k).as_bytes(), 0o600)?;
-    Ok(k)
+    // Written whole under another name, then linked in place: linking fails if a key appeared
+    // meanwhile, and nobody ever sees a half written key.
+    let mut r = [0u8; 8];
+    getrandom::getrandom(&mut r).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    let tmp = path.with_extension(format!("tmp{}", hex(&r)));
+    store::write_file(&tmp, hex(&k).as_bytes(), 0o600)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(k),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            parse(&fs::read_to_string(path)?)
+        }
+        // No hard links on this file system: create it only if it is still missing.
+        Err(_) => match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                f.write_all(hex(&k).as_bytes())?;
+                store::set_mode(path, 0o600)?;
+                Ok(k)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                parse(&fs::read_to_string(path)?)
+            }
+            Err(e) => {
+                Err(e).with_context(|| format!("could not save the key to {}", path.display()))
+            }
+        },
+    }
 }
 
 pub fn key_show() -> Result<()> {
@@ -380,32 +423,52 @@ pub fn backup(project: &Project, quiet: bool) -> Result<usize> {
     };
     let lock = project.data_dir().join("offsite").join(".lock");
     fs::create_dir_all(lock.parent().expect("the lock is in a folder"))?;
-    if let Ok(meta) = fs::metadata(&lock)
-        && meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age < Duration::from_secs(1800))
-    {
+    if !take_lock(&lock)? {
         return Ok(0);
     }
-    fs::write(&lock, std::process::id().to_string())?;
     let result = (|| -> Result<usize> {
         let mut sent = 0;
+        let mut failed = vec![];
+        // One savepoint that cannot go (too big, a network error) must not hold back the rest.
         for sp in store::list(project)? {
             if is_offsite(project, &sp.id) {
                 continue;
             }
-            let bytes = upload(&creds, project, &sp.id)?;
-            sent += 1;
-            if !quiet {
-                println!(
-                    "{} {} offsite {}",
-                    ui::ok("↑"),
-                    ui::bold(&sp.id),
-                    ui::dim(&format!("{} KB, compressed and encrypted", bytes / 1024))
-                );
+            match upload(&creds, project, &sp.id) {
+                Ok(bytes) => {
+                    sent += 1;
+                    if !quiet {
+                        println!(
+                            "{} {} offsite {}",
+                            ui::ok("↑"),
+                            ui::bold(&sp.id),
+                            ui::dim(&format!("{} KB, compressed and encrypted", bytes / 1024))
+                        );
+                    }
+                }
+                Err(e) => {
+                    if !quiet {
+                        eprintln!(
+                            "{} {} stays on this machine: {e:#}",
+                            ui::warn("!"),
+                            ui::bold(&sp.id)
+                        );
+                    }
+                    failed.push(sp.id);
+                }
             }
+        }
+        if !failed.is_empty() {
+            bail!(
+                "{} {} not copied offsite: {}",
+                failed.len(),
+                if failed.len() == 1 {
+                    "savepoint was"
+                } else {
+                    "savepoints were"
+                },
+                failed.join(", ")
+            );
         }
         Ok(sent)
     })();
@@ -415,6 +478,36 @@ pub fn backup(project: &Project, quiet: bool) -> Result<usize> {
         println!("{} every savepoint is already offsite", ui::ok("✓"));
     }
     Ok(sent)
+}
+
+/// One upload run per project. The lock file is created only if missing, so two runs that start
+/// together cannot both take it. A lock older than 30 minutes is from a run that died.
+fn take_lock(lock: &Path) -> Result<bool> {
+    for _ in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(lock)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_secs(1800));
+                if !stale {
+                    return Ok(false);
+                }
+                let _ = fs::remove_file(lock);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
 }
 
 /// After a save: upload without making anyone wait.
@@ -578,6 +671,49 @@ pub fn pull(project: &Project, only: Option<&str>, quiet: bool) -> Result<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_is_made_once_and_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        // Many processes asking at once on first use agree on one key.
+        let keys: Vec<[u8; 32]> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8).map(|_| s.spawn(|| key_at(&path).unwrap())).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]));
+        assert_eq!(key_at(&path).unwrap(), keys[0]);
+
+        // A damaged key file is an error and stays as it is.
+        fs::write(&path, "not a key é").unwrap();
+        assert!(key_at(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not a key é");
+
+        // So is one that cannot be read.
+        let unreadable = dir.path().join("folder");
+        fs::create_dir(&unreadable).unwrap();
+        assert!(key_at(&unreadable).is_err());
+        assert!(unreadable.is_dir());
+    }
+
+    #[test]
+    fn only_one_upload_run_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(".lock");
+        assert!(take_lock(&lock).unwrap());
+        assert!(!take_lock(&lock).unwrap());
+        fs::remove_file(&lock).unwrap();
+        assert!(take_lock(&lock).unwrap());
+    }
+
+    #[test]
+    fn unhex_rejects_bad_input_without_panicking() {
+        assert_eq!(unhex("0aff"), Some(vec![0x0a, 0xff]));
+        assert_eq!(unhex(" 0A\n"), Some(vec![0x0a]));
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(unhex("aébb"), None);
+        assert_eq!(unhex("zz"), None);
+    }
 
     #[test]
     fn seals_and_opens() {

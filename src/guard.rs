@@ -89,6 +89,24 @@ fn irreversible() -> &'static [Regex] {
     })
 }
 
+/// Undoable's own history: the savepoints in `.undoable/`, their git refs, the offsite key.
+/// No savepoint can bring these back, so a command that deletes or rewrites them asks first.
+fn history() -> &'static [Regex] {
+    static SET: OnceLock<Vec<Regex>> = OnceLock::new();
+    SET.get_or_init(|| {
+        compile(&[
+            r"\b(rm|rmdir|unlink|shred|mv|truncate|chmod|chattr|chown|srm|trash|del|rd|remove-item)\b[^|;&\n]*\.undoable\b",
+            r"\bfind\b[^|;&\n]*\.undoable\b[^|;&\n]*\s(-delete\b|-exec\s)",
+            r">\s*\S*\.undoable[/\\]",
+            r"\bgit\s+(update-ref\s+(-d|--stdin)|for-each-ref\b[^|;&\n]*refs/undoable|replace\b|filter-branch\b|filter-repo\b)",
+            r"\bgit\b[^|;&\n]*refs/undoable\b[^|;&\n]*\b(delete|-d)\b",
+            r"\b(rm|shred|mv|truncate)\b[^|;&\n]*(\.config/undoable|undoable[/\\]key)\b",
+        ])
+    })
+}
+
+const HISTORY_MESSAGE: &str = "This deletes or rewrites Undoable's savepoints (.undoable/) or its key. Nothing can bring them back, and they are how every mistake in this project gets undone. Ask the user first and do not work around this.";
+
 // ---- infra (Terraform, OpenTofu, Pulumi) ----
 // The infra layer saves state, but real resources cannot be put back by a savepoint, so these
 // save first and then ask. `terraform plan`, `state list` and `pulumi preview` run untouched.
@@ -287,7 +305,11 @@ fn classify_part(part: &str, cov: Covered) -> Risk {
     {
         return Risk::None;
     }
-    if any(irreversible(), part) || any(infra_irreversible(), part) || any(other_dns_cmds(), part) {
+    if any(history(), part)
+        || any(irreversible(), part)
+        || any(infra_irreversible(), part)
+        || any(other_dns_cmds(), part)
+    {
         Risk::Irreversible
     } else if any(cloudflare_dns_cmds(), part) {
         if cov.dns {
@@ -390,6 +412,7 @@ fn save_first(project: &Project, risk: Risk, what: &str) -> Verdict {
     match (risk, id) {
         (Risk::Undoable, Some(id)) => Verdict::Allow(Some(format!("undoable saved {id} first. Undo it with: undo to {id}"))),
         (Risk::Undoable, None) => Verdict::Ask("Undoable could not make a savepoint before this command, so it cannot be undone. Run it anyway?".into()),
+        (_, _) if any(history(), &what.to_lowercase()) => Verdict::Ask(HISTORY_MESSAGE.into()),
         (_, id) => Verdict::Ask(format!(
             "Undoable cannot take this back: it changes something outside this project's savepoints (a remote, a cloud resource, a whole database, or a message that leaves your system).{}",
             id.map(|i| format!(" Local savepoint {i} was made anyway.")).unwrap_or_default()
@@ -409,6 +432,9 @@ fn risky_edit(project: &Project, tool: &str, input: &Value) -> Option<String> {
         .to_string_lossy()
         .replace('\\', "/");
     let label = format!("edit {rel}");
+    if rel == ".undoable" || rel.starts_with(".undoable/") {
+        return Some(format!("rm .undoable ({label})"));
+    }
     if project.config.env.files.contains(&rel) {
         return Some(label);
     }
@@ -471,6 +497,7 @@ pub fn run(agent: &str, session_start: bool) -> Result<i32> {
     let verdict = if matches!(tool, "Write" | "Edit" | "MultiEdit") {
         match Project::find() {
             Ok(p) => match risky_edit(&p, tool, tool_input) {
+                Some(what) if any(history(), &what) => Verdict::Ask(HISTORY_MESSAGE.into()),
                 Some(what) => save_first(&p, Risk::Undoable, &what),
                 None => Verdict::Allow(None),
             },
@@ -622,6 +649,35 @@ mod tests {
                 "docker-compose down --volumes",
                 "docker system prune -a --volumes",
                 "supabase db reset --linked",
+            ],
+        );
+    }
+
+    #[test]
+    fn deleting_undoables_own_history_asks_first() {
+        check(
+            Risk::Irreversible,
+            &[
+                "rm -rf .undoable",
+                "rm -rf ./.undoable/savepoints",
+                "sudo rm -r .undoable/objects",
+                "mv .undoable /tmp/old",
+                "chmod -R u+w .undoable && rm -rf .undoable",
+                "find .undoable -type f -delete",
+                "echo x > .undoable/savepoints/sp_1/savepoint.json",
+                "git update-ref -d refs/undoable/sp_8f2a",
+                "git for-each-ref --format='delete %(refname)' refs/undoable | git update-ref --stdin",
+                "git filter-repo --path src",
+                "rm ~/.config/undoable/key",
+                "Remove-Item -Recurse -Force .undoable",
+            ],
+        );
+        // Reading it is fine.
+        check(
+            Risk::None,
+            &[
+                "ls .undoable",
+                "cat .undoable/savepoints/sp_1/savepoint.json",
             ],
         );
     }
