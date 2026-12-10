@@ -1418,3 +1418,63 @@ fn postgres_without_superuser_restores_cycles_and_never_rewinds_sequences() {
     psql(&admin, &format!("DROP DATABASE {name}"));
     psql(&admin, &format!("DROP ROLE {role}"));
 }
+
+fn data_roots(d: &Path, id: &str) -> Vec<String> {
+    let m: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            d.join(".undoable/savepoints")
+                .join(id)
+                .join("savepoint.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut out = vec![];
+    for l in m["layers"].as_array().unwrap() {
+        for t in l["tables"].as_array().into_iter().flatten() {
+            if let Some(r) = t["root"].as_str() {
+                out.push(format!("{}={r}", t["name"].as_str().unwrap_or("")));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn unchanged_data_is_not_stored_again_and_small_changes_stay_exact() {
+    let tmp = app();
+    let d = tmp.path();
+    // Enough rows for a tree with many nodes.
+    let mut batch = String::from("BEGIN;");
+    for i in 0..3000 {
+        batch += &format!("INSERT INTO users(email, phone) VALUES ('u{i}@x', '{i}');");
+    }
+    batch += "COMMIT;";
+    sql(d, &batch);
+    ok(d, &["init"]);
+    let id = |out: String| out.split_whitespace().nth(1).unwrap().to_string();
+    let a = id(ok(d, &["save", "a"]));
+    let b = id(ok(d, &["save", "b"]));
+    assert_eq!(data_roots(d, &a), data_roots(d, &b));
+
+    // One row changed: a new root for users, the same for events.
+    sql(d, "UPDATE users SET phone = 'changed' WHERE id = 1500;");
+    let c = id(ok(d, &["save", "c"]));
+    assert_ne!(data_roots(d, &a), data_roots(d, &c));
+    let out = ok(d, &["diff", &a]);
+    assert!(out.contains("users") && out.contains("1 changed"), "{out}");
+
+    // And it goes back exactly.
+    sql(
+        d,
+        "DELETE FROM users WHERE id > 2000; UPDATE users SET email = 'x';",
+    );
+    ok(d, &["to", &a, "--exact"]);
+    let c2 = Connection::open(d.join("data/app.db")).unwrap();
+    let (n, phone): (i64, String) = c2
+        .query_row("SELECT count(*), (SELECT phone FROM users WHERE id = 1500) FROM users WHERE email LIKE 'u%' OR email LIKE '_@x'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((n, phone.as_str()), (3002, "1497"));
+    assert!(ok(d, &["verify"]).contains("every block intact"));
+}

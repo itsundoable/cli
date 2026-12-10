@@ -180,6 +180,30 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// True when nothing below `level` is waiting to be written, so a finished node of that
+    /// level can be added whole (see `splice`).
+    fn empty_up_to(&self, level: usize) -> bool {
+        self.levels.iter().take(level + 1).all(|l| l.n == 0)
+    }
+
+    /// Adds a finished node of `level` (with `count` entries, the first of them `first`) as if
+    /// every entry under it had been pushed. Only valid when `empty_up_to(level)` and the node
+    /// was closed by a boundary, not by the end of its tree: then pushing its entries one by one
+    /// would rebuild exactly this node, so its hash can be used without opening it.
+    fn graft(&mut self, level: usize, h: &str, count: u64, first: &[u8]) -> Result<()> {
+        if let Some(last) = &self.last
+            && last.as_slice() >= first
+        {
+            bail!("tree keys must be unique and sorted");
+        }
+        self.last = Some(first.to_vec());
+        self.total += count;
+        for l in 0..=level {
+            self.level(l).emitted += 1;
+        }
+        self.add_child(level + 1, h, count)
+    }
+
     /// Writes the remaining nodes. Returns the root hash and the number of entries.
     pub fn finish(mut self) -> Result<(String, u64)> {
         if self.total == 0 {
@@ -219,6 +243,169 @@ pub fn build(objs: &Objects, mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(St
         b.push(k, v)?;
     }
     b.finish()
+}
+
+/// The bucket a key belongs to: its first two bytes (see `data::key_of`).
+fn bucket(key: &[u8]) -> u16 {
+    u16::from_be_bytes([
+        key.first().copied().unwrap_or(0),
+        key.get(1).copied().unwrap_or(0),
+    ])
+}
+
+/// The tree of `root` with every entry of the `changed` buckets replaced by `fresh` (sorted,
+/// unique, all in changed buckets). The result is the same tree, hash for hash, as building it
+/// from scratch, but subtrees that hold no changed bucket are added whole without being read:
+/// only the first key of each is looked up, by opening its leftmost leaf. A save after a small
+/// change reads a few percent of the old tree instead of all of it.
+pub fn splice(
+    objs: &Objects,
+    root: &str,
+    changed: &HashSet<u16>,
+    fresh: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(String, u64)> {
+    let mut s = Splice {
+        objs,
+        changed: {
+            let mut v: Vec<u16> = changed.iter().copied().collect();
+            v.sort_unstable();
+            v
+        },
+        fresh,
+        next: 0,
+        b: Builder::new(objs),
+    };
+    if let Some(first) = leftmost(objs, root)? {
+        let level = level_of(objs, root)?;
+        s.walk(root, level, &first, None, true)?;
+    }
+    s.flush_fresh(None)?;
+    s.b.finish()
+}
+
+/// The first key under a node, or None for an empty tree.
+fn leftmost(objs: &Objects, h: &str) -> Result<Option<Vec<u8>>> {
+    match load(objs, h)? {
+        Node::Leaf(items) => Ok(items.into_iter().next().map(|(k, _)| k)),
+        Node::Inner(_, children) => match children.first() {
+            Some((c, _)) => leftmost(objs, c),
+            None => Ok(None),
+        },
+    }
+}
+
+struct Splice<'a> {
+    objs: &'a Objects,
+    /// Sorted.
+    changed: Vec<u16>,
+    fresh: &'a [(Vec<u8>, Vec<u8>)],
+    next: usize,
+    b: Builder<'a>,
+}
+
+impl Splice<'_> {
+    /// Pushes the fresh entries that sort before `until` (all of them for None).
+    fn flush_fresh(&mut self, until: Option<&[u8]>) -> Result<()> {
+        while let Some((k, v)) = self.fresh.get(self.next) {
+            if until.is_some_and(|u| k.as_slice() >= u) {
+                break;
+            }
+            self.b.push(k, v)?;
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether keys in [lo, hi) may be in a changed bucket or have a fresh entry.
+    fn touched(&self, lo: &[u8], hi: Option<&[u8]>) -> bool {
+        let (blo, bhi) = (bucket(lo), hi.map_or(u16::MAX, bucket));
+        let i = self.changed.partition_point(|&b| b < blo);
+        if self.changed.get(i).is_some_and(|&b| b <= bhi) {
+            return true;
+        }
+        self.fresh
+            .get(self.next)
+            .is_some_and(|(k, _)| hi.is_none_or(|h| k.as_slice() < h))
+    }
+
+    /// `first` is the node's first key, `upper` the first key after it (None at the end).
+    /// `last` marks the right edge of the old tree, where nodes were closed by the end of the
+    /// data rather than a boundary, so they are never added whole.
+    fn walk(
+        &mut self,
+        h: &str,
+        level: u8,
+        first: &[u8],
+        upper: Option<&[u8]>,
+        last: bool,
+    ) -> Result<()> {
+        let node = load(self.objs, h)?;
+        self.walk_node(node, level, first, upper, last)
+    }
+
+    fn walk_node(
+        &mut self,
+        node: Node,
+        level: u8,
+        first: &[u8],
+        upper: Option<&[u8]>,
+        last: bool,
+    ) -> Result<()> {
+        match node {
+            Node::Leaf(items) => {
+                for (k, v) in items {
+                    if self.changed.binary_search(&bucket(&k)).is_ok() {
+                        continue;
+                    }
+                    self.flush_fresh(Some(&k))?;
+                    self.b.push(&k, &v)?;
+                }
+            }
+            Node::Inner(_, children) => {
+                // Children that are leaves are opened to find their first key anyway: keep them,
+                // so a leaf that has to be walked is not read twice.
+                let mut leaves: Vec<Option<Node>> = Vec::with_capacity(children.len());
+                let mut firsts = Vec::with_capacity(children.len());
+                for (i, (c, _)) in children.iter().enumerate() {
+                    if level == 1 {
+                        let leaf = load(self.objs, c)?;
+                        let k = match &leaf {
+                            Node::Leaf(items) => items.first().map(|(k, _)| k.clone()),
+                            Node::Inner(..) => None,
+                        };
+                        firsts.push(if i == 0 {
+                            first.to_vec()
+                        } else {
+                            k.context("a stored node is damaged")?
+                        });
+                        leaves.push(Some(leaf));
+                    } else {
+                        firsts.push(if i == 0 {
+                            first.to_vec()
+                        } else {
+                            leftmost(self.objs, c)?.context("a stored node is damaged")?
+                        });
+                        leaves.push(None);
+                    }
+                }
+                let n = children.len();
+                for (i, (c, count)) in children.iter().enumerate() {
+                    let hi = firsts.get(i + 1).map(Vec::as_slice).or(upper);
+                    let edge = last && i + 1 == n;
+                    self.flush_fresh(Some(&firsts[i]))?;
+                    let child = level as usize - 1;
+                    if !edge && self.b.empty_up_to(child) && !self.touched(&firsts[i], hi) {
+                        self.b.graft(child, c, *count, &firsts[i])?;
+                    } else if let Some(leaf) = leaves[i].take() {
+                        self.walk_node(leaf, level - 1, &firsts[i], hi, edge)?;
+                    } else {
+                        self.walk(c, level - 1, &firsts[i], hi, edge)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Called with each key and value.
@@ -432,6 +619,72 @@ mod tests {
         nodes(&o, &rb, &mut y).unwrap();
         let shared = y.iter().filter(|h| x.contains(h)).count();
         assert!(shared * 10 > y.len() * 8, "{shared} of {}", y.len());
+    }
+
+    /// Splicing must give the very tree a full build gives, for any data and any change.
+    #[test]
+    fn splice_equals_a_full_build() {
+        let (_d, o) = objs();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..60 {
+            let n = [0, 1, 50, 700, 5_000, 40_000][round % 6];
+            let key = |b: u16, i: u64| {
+                let mut k = b.to_be_bytes().to_vec();
+                k.extend_from_slice(&i.to_be_bytes());
+                k
+            };
+            let mut old: Vec<(Vec<u8>, Vec<u8>)> = (0..n)
+                .map(|_| {
+                    let i = rnd();
+                    // Some rows big enough to close nodes by size.
+                    let len = if rnd() % 50 == 0 { 3_000 } else { 20 };
+                    (key((i % 1024) as u16, i), vec![(i % 251) as u8; len])
+                })
+                .collect();
+            old.sort();
+            old.dedup_by(|a, b| a.0 == b.0);
+            let (root, _) = build(&o, old.clone()).unwrap();
+
+            // A few changed buckets, or many, or all.
+            let nchanged = [0, 1, 3, 40, 1024][(rnd() % 5) as usize];
+            let changed: HashSet<u16> = (0..nchanged).map(|_| (rnd() % 1024) as u16).collect();
+            let mut fresh: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+            for (k, v) in old.iter().filter(|(k, _)| changed.contains(&bucket(k))) {
+                match rnd() % 3 {
+                    0 => {} // deleted
+                    1 => fresh.push((k.clone(), b"changed".to_vec())),
+                    _ => fresh.push((k.clone(), v.clone())),
+                }
+            }
+            for b in &changed {
+                for _ in 0..(rnd() % 4) {
+                    fresh.push((key(*b, rnd()), b"new".to_vec()));
+                }
+            }
+            fresh.sort();
+            fresh.dedup_by(|a, b| a.0 == b.0);
+
+            let mut want: Vec<(Vec<u8>, Vec<u8>)> = old
+                .iter()
+                .filter(|(k, _)| !changed.contains(&bucket(k)))
+                .cloned()
+                .collect();
+            want.extend(fresh.iter().cloned());
+            let (full, nf) = build(&o, want).unwrap();
+            let (spliced, ns) = splice(&o, &root, &changed, &fresh).unwrap();
+            assert_eq!(
+                (spliced.as_str(), ns),
+                (full.as_str(), nf),
+                "round {round}, {n} rows, {} changed",
+                changed.len()
+            );
+        }
     }
 
     #[test]

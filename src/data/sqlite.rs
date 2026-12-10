@@ -1,7 +1,7 @@
 //! SQLite (and libSQL files). The file is read inside one read transaction, so a savepoint is
 //! consistent while the app keeps writing.
 
-use super::{Col, Driver, Schema, Shape, Table, Val, local_bucket};
+use super::{Col, Driver, Schema, Shape, Table, Val, row_bucket};
 use anyhow::{Context, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
@@ -219,17 +219,46 @@ impl Driver for Sqlite {
         let mut stmt = conn.prepare(&format!("SELECT {} FROM {}", Self::select_list(t), t.id))?;
         let n = t.cols.len();
         let mut rows = stmt.query([])?;
+        let mut scratch = Vec::with_capacity(32);
         while let Some(r) = rows.next()? {
             let row: Vec<Val> = (0..n).map(|i| to_val(r.get_ref_unwrap(i))).collect();
-            let pk: Vec<Val> = t.pk.iter().map(|&i| row[i].clone()).collect();
             let b = if t.pk.is_empty() {
                 0
             } else {
-                local_bucket(&pk)
+                row_bucket(t, &row, &mut scratch)
             };
             f(b, row)?;
         }
         Ok(())
+    }
+
+    /// The database file and its WAL or rollback journal, hashed as bytes while the read is
+    /// open. SQLite's own content is a function of exactly these bytes, so the same hash means
+    /// the same data. A checkpoint running meanwhile can only make the hash differ (a full read
+    /// follows), never make different data look the same.
+    fn digest(&mut self) -> Result<Option<String>> {
+        if self.conn.is_none() {
+            return Ok(None);
+        }
+        let mut h = blake3::Hasher::new();
+        for suffix in ["", "-wal", "-journal"] {
+            let mut p = self.path.clone().into_os_string();
+            p.push(suffix);
+            h.update(suffix.as_bytes());
+            match std::fs::File::open(&p) {
+                Ok(f) => {
+                    let len = f.metadata()?.len();
+                    h.update(&len.to_le_bytes());
+                    let mut r = std::io::BufReader::with_capacity(1 << 20, f);
+                    std::io::copy(&mut r, &mut h)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    h.update(b"none");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Some(format!("sqlite:{}", h.finalize().to_hex())))
     }
 
     fn done_reading(&mut self) -> Result<()> {

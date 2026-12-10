@@ -96,6 +96,10 @@ pub enum Layer {
         kind: String,
         schema: String,
         tables: Vec<crate::data::TableState>,
+        /// A hash of the database files (SQLite): the same digest means the same data, so the
+        /// next save reuses this snapshot without reading a row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
     },
     /// Infrastructure as code state (Terraform, OpenTofu, Pulumi), stored in `.undoable/objects`.
     Infra {

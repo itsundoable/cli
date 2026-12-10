@@ -526,8 +526,12 @@ impl Driver for Pg {
     }
 
     fn buckets(&mut self, t: &Table) -> Result<Option<Vec<(u16, String)>>> {
+        // Each row is turned into text once and hashed twice, and the bigint sums are added in
+        // 128 bits instead of numeric. The text that comes out is exactly what older versions
+        // stored, so their fingerprints still match.
         let sql = format!(
-            "SELECT {b}, count(*)::text || ':' || sum(hashtextextended(x::text, 0)::numeric)::text || ':' || sum(hashtextextended(x::text, 7)::numeric)::text FROM {} x GROUP BY 1",
+            "SELECT b, count(*)::text || ':' || sum(hashtextextended(s, 0))::text || ':' || sum(hashtextextended(s, 7))::text \
+             FROM (SELECT {b} AS b, x::text AS s FROM {} x) y GROUP BY 1",
             t.id,
             b = Self::bucket_expr(t)
         );
@@ -559,11 +563,12 @@ impl Driver for Pg {
             Self::bucket_expr(t)
         };
         let mut sql = format!("SELECT {bucket}, {} FROM {} x", cols.join(", "), t.id);
-        let list: Vec<i32> = only.unwrap_or(&[]).iter().map(|&b| b as i32).collect();
-        let mut params: Vec<&(dyn ToSql + Sync)> = vec![];
-        if only.is_some() {
-            sql += &format!(" WHERE {bucket} = ANY($1::int4[])");
-            params.push(&list);
+        let params: Vec<&(dyn ToSql + Sync)> = vec![];
+        if let Some(only) = only {
+            // Written into the SQL rather than passed as a parameter: a constant array is looked
+            // up with a hash (Postgres 14+), a parameter is searched end to end for every row.
+            let list: Vec<String> = only.iter().map(u16::to_string).collect();
+            sql += &format!(" WHERE {bucket} = ANY('{{{}}}'::int4[])", list.join(","));
         }
         let mut it = self
             .client
@@ -741,6 +746,50 @@ impl Driver for Pg {
             "UPDATE {} SET {} WHERE {}",
             t.id,
             sets.join(", "),
+            wh.join(" AND ")
+        );
+        self.try_exec(&sql, &params)
+    }
+
+    fn update_many(&mut self, t: &Table, rows: &[Vec<Val>]) -> Result<()> {
+        if rows.len() == 1 {
+            return self.update(t, &rows[0]);
+        }
+        let set: Vec<usize> = (0..t.cols.len())
+            .filter(|i| !t.pk.contains(i) && !t.cols[*i].insert_only)
+            .collect();
+        if set.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        // UPDATE t SET a = v.c1 ... FROM (VALUES (...), (...)) v(c0, c1 ...) WHERE t.pk = v.c0
+        let cols: Vec<usize> = t.pk.iter().copied().chain(set.iter().copied()).collect();
+        let mut params = vec![];
+        let mut values = vec![];
+        for row in rows {
+            let mut one = vec![];
+            for &i in &cols {
+                params.push(row[i].as_text());
+                one.push(param(&t.cols[i], params.len()));
+            }
+            values.push(format!("({})", one.join(", ")));
+        }
+        let names: Vec<String> = (0..cols.len()).map(|k| format!("c{k}")).collect();
+        let sets: Vec<String> = set
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| format!("{} = v.c{}", qi(&t.cols[i].name), t.pk.len() + k))
+            .collect();
+        let wh: Vec<String> =
+            t.pk.iter()
+                .enumerate()
+                .map(|(k, &i)| format!("x.{} = v.c{k}", qi(&t.cols[i].name)))
+                .collect();
+        let sql = format!(
+            "UPDATE {} AS x SET {} FROM (VALUES {}) AS v({}) WHERE {}",
+            t.id,
+            sets.join(", "),
+            values.join(", "),
+            names.join(", "),
             wh.join(" AND ")
         );
         self.try_exec(&sql, &params)

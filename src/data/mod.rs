@@ -50,6 +50,13 @@ impl Val {
 pub fn encode(vals: &[Val]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 8);
     for v in vals {
+        encode_val(&mut out, v);
+    }
+    out
+}
+
+fn encode_val(out: &mut Vec<u8>, v: &Val) {
+    {
         match v {
             Val::Null => out.push(0),
             Val::Int(i) => {
@@ -62,17 +69,16 @@ pub fn encode(vals: &[Val]) -> Vec<u8> {
             }
             Val::Text(s) => {
                 out.push(3);
-                put_varint(&mut out, s.len() as u64);
+                put_varint(out, s.len() as u64);
                 out.extend_from_slice(s.as_bytes());
             }
             Val::Bytes(b) => {
                 out.push(4);
-                put_varint(&mut out, b.len() as u64);
+                put_varint(out, b.len() as u64);
                 out.extend_from_slice(b);
             }
         }
     }
-    out
 }
 
 pub fn decode(mut d: &[u8]) -> Result<Vec<Val>> {
@@ -185,6 +191,11 @@ pub trait Driver {
         f: &mut dyn FnMut(u16, Vec<Val>) -> Result<()>,
     ) -> Result<()>;
     fn done_reading(&mut self) -> Result<()>;
+    /// A hash of everything the database holds, cheaper than reading it, taken inside the read
+    /// started by `read`. Equal digests must mean equal data. None when the engine cannot.
+    fn digest(&mut self) -> Result<Option<String>> {
+        Ok(None)
+    }
 
     /// Starts writing and brings the schema back to `target`.
     fn reshape(
@@ -196,6 +207,13 @@ pub trait Driver {
     /// Each call is all or nothing: on error nothing of it was applied and writing can go on.
     fn insert(&mut self, t: &Table, cols: &[usize], rows: &[Vec<Val>]) -> Result<()>;
     fn update(&mut self, t: &Table, row: &[Val]) -> Result<()>;
+    /// Several updates in one statement where the engine can. All or nothing, like `insert`.
+    fn update_many(&mut self, t: &Table, rows: &[Vec<Val>]) -> Result<()> {
+        match rows {
+            [row] => self.update(t, row),
+            _ => bail!("one row at a time"),
+        }
+    }
     fn delete(&mut self, t: &Table, keys: &[Vec<Val>]) -> Result<()>;
     fn clear(&mut self, t: &Table) -> Result<()>;
     /// Called once before any row is written, with the tables that will get writes.
@@ -238,19 +256,72 @@ pub fn local_bucket(pk: &[Val]) -> u16 {
     u16::from_be_bytes([h.as_bytes()[0], h.as_bytes()[1]]) % BUCKETS
 }
 
-fn key_of(t: &Table, bucket: u16, row: &[Val]) -> Vec<u8> {
-    let mut k = bucket.to_be_bytes().to_vec();
-    if t.pk.is_empty() {
-        k.extend_from_slice(&blake3::hash(&encode(row)).as_bytes()[..16]);
-    } else {
-        let pk: Vec<Val> = t.pk.iter().map(|&i| row[i].clone()).collect();
-        k.extend_from_slice(&encode(&pk));
+/// `local_bucket` of the key columns of `row`, without copying them out first.
+pub fn row_bucket(t: &Table, row: &[Val], scratch: &mut Vec<u8>) -> u16 {
+    scratch.clear();
+    for &i in &t.pk {
+        encode_val(scratch, &row[i]);
     }
+    let h = blake3::hash(scratch);
+    u16::from_be_bytes([h.as_bytes()[0], h.as_bytes()[1]]) % BUCKETS
+}
+
+fn key_of(t: &Table, bucket: u16, row: &[Val]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(24);
+    key_into(&mut k, t, bucket, row);
     k
 }
 
-fn bucket_of(key: &[u8]) -> u16 {
-    u16::from_be_bytes([key[0], key.get(1).copied().unwrap_or(0)])
+/// Appends the tree key of `row`: its bucket, then its primary key as `encode` writes it.
+fn key_into(out: &mut Vec<u8>, t: &Table, bucket: u16, row: &[Val]) {
+    out.extend_from_slice(&bucket.to_be_bytes());
+    if t.pk.is_empty() {
+        out.extend_from_slice(&blake3::hash(&encode(row)).as_bytes()[..16]);
+    } else {
+        for &i in &t.pk {
+            encode_val(out, &row[i]);
+        }
+    }
+}
+
+/// The rows of one bucket as keys and values packed in one buffer: a million rows are a
+/// thousand allocations instead of two million, which is most of the cost of reading them.
+#[derive(Default)]
+struct Packed {
+    buf: Vec<u8>,
+    /// Start of the key, length of the key, length of the value (which follows the key).
+    idx: Vec<(usize, usize, usize)>,
+}
+
+impl Packed {
+    fn push(&mut self, t: &Table, bucket: u16, row: &[Val]) {
+        let start = self.buf.len();
+        key_into(&mut self.buf, t, bucket, row);
+        let klen = self.buf.len() - start;
+        for v in row {
+            encode_val(&mut self.buf, v);
+        }
+        self.idx.push((start, klen, self.buf.len() - start - klen));
+    }
+
+    fn get(&self, i: usize) -> (&[u8], &[u8]) {
+        let (s, k, v) = self.idx[i];
+        (&self.buf[s..s + k], &self.buf[s + k..s + k + v])
+    }
+
+    fn sort(&mut self) {
+        let buf = &self.buf;
+        self.idx
+            .sort_unstable_by(|a, b| buf[a.0..a.0 + a.1].cmp(&buf[b.0..b.0 + b.1]));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.idx.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.idx.len()
+    }
 }
 
 fn encode_fps(fps: &[(u16, String)]) -> Vec<u8> {
@@ -291,6 +362,15 @@ pub struct Snapshot {
     pub schema: Schema,
     pub schema_obj: String,
     pub tables: Vec<TableState>,
+    pub digest: Option<String>,
+}
+
+/// The last stored snapshot of a database, to save only what changed since.
+pub struct Prev {
+    pub schema_obj: String,
+    pub schema: Schema,
+    pub tables: Vec<TableState>,
+    pub digest: Option<String>,
 }
 
 pub fn load_schema(objs: &Objects, h: &str) -> Result<Schema> {
@@ -299,20 +379,32 @@ pub fn load_schema(objs: &Objects, h: &str) -> Result<Schema> {
 
 /// Reads the whole database into state trees. With `prev` (the last snapshot of the same
 /// database), tables and buckets whose fingerprint did not move are taken from it unread.
-pub fn capture(
-    drv: &mut dyn Driver,
-    objs: &Objects,
-    prev: Option<&(Schema, Vec<TableState>)>,
-) -> Result<Snapshot> {
+pub fn capture(drv: &mut dyn Driver, objs: &Objects, prev: Option<&Prev>) -> Result<Snapshot> {
     let schema = drv.read()?;
+    let digest = drv.digest()?;
+    // Byte for byte the same database as last time: nothing to read.
+    if let (Some(d), Some(p)) = (&digest, prev)
+        && p.digest.as_ref() == Some(d)
+        && objs.has(&p.schema_obj)
+        && p.tables.iter().all(|t| objs.has(&t.root))
+    {
+        drv.done_reading()?;
+        return Ok(Snapshot {
+            schema: p.schema.clone(),
+            schema_obj: p.schema_obj.clone(),
+            tables: p.tables.clone(),
+            digest,
+        });
+    }
     let mut tables = vec![];
     for t in &schema.tables {
-        let before = prev.and_then(|(s, states)| {
-            let pt = s
+        let before = prev.and_then(|p| {
+            let pt = p
+                .schema
                 .tables
                 .iter()
                 .find(|x| x.name == t.name && x.sig == t.sig)?;
-            let ps = states.iter().find(|x| x.name == t.name)?;
+            let ps = p.tables.iter().find(|x| x.name == t.name)?;
             objs.has(&ps.root).then_some((pt, ps))
         });
         tables.push(
@@ -326,6 +418,7 @@ pub fn capture(
         schema,
         schema_obj,
         tables,
+        digest,
     })
 }
 
@@ -335,80 +428,214 @@ fn capture_table(
     t: &Table,
     prev: Option<(&Table, &TableState)>,
 ) -> Result<TableState> {
-    let fps = if t.pk.is_empty() {
-        None
-    } else {
-        drv.buckets(t)?
-    };
-    let fps_obj = match &fps {
-        Some(f) => Some(objs.put(&encode_fps(f))?),
-        None => None,
-    };
-    if let (Some(fps), Some((_, ps))) = (&fps, prev)
-        && let Some(old) = &ps.fps
-        && objs.has(old)
-    {
-        if fps_obj.as_ref() == Some(old) {
-            return Ok(TableState {
-                fps: fps_obj,
-                ..ps.clone()
-            });
-        }
-        let old = decode_fps(&objs.get(old)?)?;
-        let new: BTreeMap<u16, String> = fps.iter().cloned().collect();
-        let changed: Vec<u16> = old
-            .keys()
-            .chain(new.keys())
-            .copied()
-            .collect::<std::collections::BTreeSet<u16>>()
-            .into_iter()
-            .filter(|b| old.get(b) != new.get(b))
-            .collect();
-        let changed_set: HashSet<u16> = changed.iter().copied().collect();
-        let mut fetched = vec![];
-        drv.scan(t, Some(&changed), &mut |b, row| {
-            fetched.push((key_of(t, b, &row), encode(&row)));
+    // The previous state of this table and its bucket fingerprints, when both are still stored.
+    let before = prev.and_then(|(_, ps)| {
+        let fps = ps.fps.as_ref().filter(|f| objs.has(f))?;
+        Some((ps, fps.as_str()))
+    });
+    if t.pk.is_empty() {
+        // Without a key there are no buckets to compare: the table is read and stored whole.
+        let mut entries = vec![];
+        drv.scan(t, None, &mut |b, row| {
+            entries.push((key_of(t, b, &row), encode(&row)));
             Ok(())
         })?;
-        fetched.sort();
-        let mut b = tree::Builder::new(objs);
-        let mut i = 0;
-        tree::for_each(objs, &ps.root, &mut |k, v| {
-            if changed_set.contains(&bucket_of(k)) {
-                return Ok(());
-            }
-            while i < fetched.len() && fetched[i].0.as_slice() < k {
-                b.push(&fetched[i].0, &fetched[i].1)?;
-                i += 1;
-            }
-            b.push(k, v)
-        })?;
-        for (k, v) in &fetched[i..] {
-            b.push(k, v)?;
-        }
-        let (root, rows) = b.finish()?;
+        unique_keys(&mut entries);
+        let (root, rows) = tree::build(objs, entries)?;
         return Ok(TableState {
             name: t.name.clone(),
             rows,
             root,
-            fps: fps_obj,
+            fps: None,
         });
     }
-    let mut entries = vec![];
+
+    // The database fingerprints its buckets itself: only changed buckets are read.
+    if let Some(fps) = drv.buckets(t)? {
+        let fps_obj = objs.put(&encode_fps(&fps))?;
+        let Some((ps, old)) = before else {
+            return build_packed(objs, t, scan_packed(drv, t)?, fps_obj);
+        };
+        if fps_obj == old {
+            return Ok(TableState {
+                fps: Some(fps_obj),
+                ..ps.clone()
+            });
+        }
+        let nonempty = fps.len();
+        let changed = changed_buckets(&decode_fps(&objs.get(old)?)?, &fps.into_iter().collect());
+        // Past a quarter of the buckets, one plain read and a fresh tree beat reading the old one.
+        if changed.len() * 4 > nonempty.max(1) {
+            return build_packed(objs, t, scan_packed(drv, t)?, fps_obj);
+        }
+        let list: Vec<u16> = changed.iter().copied().collect();
+        let mut fresh = vec![];
+        drv.scan(t, Some(&list), &mut |b, row| {
+            // Only rows of the buckets asked for: splice replaces exactly those.
+            if changed.contains(&b) {
+                fresh.push((key_of(t, b, &row), encode(&row)));
+            }
+            Ok(())
+        })?;
+        fresh.sort_unstable();
+        fresh.dedup_by(|a, b| a.0 == b.0);
+        let (root, rows) = tree::splice(objs, &ps.root, &changed, &fresh)?;
+        return Ok(TableState {
+            name: t.name.clone(),
+            rows,
+            root,
+            fps: Some(fps_obj),
+        });
+    }
+
+    // A local database (SQLite): reading every row is cheap, building the tree is not. Rows are
+    // fingerprinted per bucket here, and only buckets that changed since the last savepoint are
+    // sorted and written; the rest of the old tree is reused as it is.
+    let by_bucket = scan_packed(drv, t)?;
+    let fps = local_fingerprints(&by_bucket);
+    let fps_obj = objs.put(&encode_fps(&fps))?;
+    if let Some((ps, old)) = before {
+        if fps_obj == old {
+            return Ok(TableState {
+                fps: Some(fps_obj),
+                ..ps.clone()
+            });
+        }
+        let nonempty = fps.len();
+        let changed = changed_buckets(&decode_fps(&objs.get(old)?)?, &fps.into_iter().collect());
+        // Past a quarter of the buckets, reading the old tree costs more than building anew.
+        if changed.len() * 4 > nonempty.max(1) {
+            return build_packed(objs, t, by_bucket, fps_obj);
+        }
+        let mut fresh = vec![];
+        for &b in &changed {
+            let rows = &by_bucket[b as usize];
+            fresh.extend((0..rows.len()).map(|i| {
+                let (k, v) = rows.get(i);
+                (k.to_vec(), v.to_vec())
+            }));
+        }
+        fresh.sort_unstable();
+        fresh.dedup_by(|a, b| a.0 == b.0);
+        let (root, rows) = tree::splice(objs, &ps.root, &changed, &fresh)?;
+        return Ok(TableState {
+            name: t.name.clone(),
+            rows,
+            root,
+            fps: Some(fps_obj),
+        });
+    }
+    build_packed(objs, t, by_bucket, fps_obj)
+}
+
+/// Every row of `t`, packed per bucket.
+fn scan_packed(drv: &mut dyn Driver, t: &Table) -> Result<Vec<Packed>> {
+    let mut by_bucket: Vec<Packed> = (0..BUCKETS).map(|_| Packed::default()).collect();
     drv.scan(t, None, &mut |b, row| {
-        entries.push((key_of(t, b, &row), encode(&row)));
+        by_bucket[(b % BUCKETS) as usize].push(t, b, &row);
         Ok(())
     })?;
-    if t.pk.is_empty() {
-        unique_keys(&mut entries);
+    Ok(by_bucket)
+}
+
+fn build_packed(
+    objs: &Objects,
+    t: &Table,
+    mut by_bucket: Vec<Packed>,
+    fps_obj: String,
+) -> Result<TableState> {
+    sort_buckets(&mut by_bucket);
+    let mut b = tree::Builder::new(objs);
+    for rows in &by_bucket {
+        let mut last: Option<&[u8]> = None;
+        for i in 0..rows.len() {
+            let (k, v) = rows.get(i);
+            // Keys are unique per table, but a broken index could repeat one: keep the first.
+            if last != Some(k) {
+                b.push(k, v)?;
+            }
+            last = Some(k);
+        }
     }
-    let (root, rows) = tree::build(objs, entries)?;
+    let (root, rows) = b.finish()?;
     Ok(TableState {
         name: t.name.clone(),
         rows,
         root,
-        fps: fps_obj,
+        fps: Some(fps_obj),
     })
+}
+
+/// Buckets whose fingerprint differs, or that exist on one side only.
+fn changed_buckets(old: &BTreeMap<u16, String>, new: &BTreeMap<u16, String>) -> HashSet<u16> {
+    old.keys()
+        .chain(new.keys())
+        .copied()
+        .filter(|b| old.get(b) != new.get(b))
+        .collect()
+}
+
+/// Count and two 64 bit sums of a hash of every row, order independent. Two buckets with the
+/// same fingerprint hold the same rows (a collision is a 1 in 2^128 chance).
+fn local_fingerprint(rows: &Packed) -> String {
+    let (mut sum, mut xor) = (0u64, 0u64);
+    for i in 0..rows.len() {
+        let (k, v) = rows.get(i);
+        let mut h = blake3::Hasher::new();
+        h.update(&(k.len() as u64).to_le_bytes());
+        h.update(k);
+        h.update(v);
+        let d = h.finalize();
+        let d = d.as_bytes();
+        sum = sum.wrapping_add(u64::from_le_bytes(d[..8].try_into().expect("8 bytes")));
+        xor ^= u64::from_le_bytes(d[8..16].try_into().expect("8 bytes"));
+    }
+    format!("l{}:{sum:016x}:{xor:016x}", rows.len())
+}
+
+/// The fingerprint of every bucket that has rows, spread over the machine's cores.
+fn local_fingerprints(by_bucket: &[Packed]) -> Vec<(u16, String)> {
+    let per = by_bucket.len().div_ceil(cores()).max(1);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = by_bucket
+            .chunks(per)
+            .enumerate()
+            .map(|(c, chunk)| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, rows)| !rows.is_empty())
+                        .map(|(i, rows)| ((c * per + i) as u16, local_fingerprint(rows)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().expect("fingerprinting does not panic"))
+            .collect()
+    })
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+}
+
+/// Sorts every bucket, spread over the machine's cores.
+fn sort_buckets(by_bucket: &mut [Packed]) {
+    let per = by_bucket.len().div_ceil(cores()).max(1);
+    std::thread::scope(|s| {
+        for chunk in by_bucket.chunks_mut(per) {
+            s.spawn(move || {
+                for rows in chunk {
+                    rows.sort();
+                }
+            });
+        }
+    });
 }
 
 /// Parents before the tables that point at them.
@@ -694,17 +921,20 @@ fn restore_inner(
                 }
             }
             let mut fail_u = vec![];
-            for row in updates {
-                match drv.update(t, &row) {
-                    Ok(()) => out.back += 1,
+            // Many rows per statement first: one round trip each instead of one per row, which
+            // is what an undo of thousands of rows on a remote database spends its time on.
+            let per = (30_000 / t.cols.len().max(1)).clamp(1, 500);
+            for chunk in updates.chunks(if pass == 0 { per } else { 1 }) {
+                match drv.update_many(t, chunk) {
+                    Ok(()) => out.back += chunk.len() as u64,
                     Err(e) if last => {
-                        out.skipped += 1;
+                        out.skipped += chunk.len() as u64;
                         if out.notes.len() < 5 {
                             out.notes
                                 .push(format!("{}: a row could not go back: {e:#}", t.name));
                         }
                     }
-                    Err(_) => fail_u.push(row),
+                    Err(_) => fail_u.extend(chunk.iter().cloned()),
                 }
             }
             if !fail_i.is_empty() || !fail_u.is_empty() {

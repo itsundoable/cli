@@ -93,11 +93,7 @@ fn kind_name(k: DatabaseKind) -> &'static str {
 }
 
 /// The newest stored snapshot of this database, so unchanged data is not read again.
-fn previous(
-    objs: &Objects,
-    db: &DatabaseConfig,
-    history: &[Savepoint],
-) -> Option<(data::Schema, Vec<data::TableState>)> {
+fn previous(objs: &Objects, db: &DatabaseConfig, history: &[Savepoint]) -> Option<data::Prev> {
     history.iter().rev().find_map(|sp| {
         sp.layers.iter().find_map(|l| match l {
             Layer::Data {
@@ -105,9 +101,15 @@ fn previous(
                 kind,
                 schema,
                 tables,
-            } if name == &db.name && kind == kind_name(db.kind) => data::load_schema(objs, schema)
-                .ok()
-                .map(|s| (s, tables.clone())),
+                digest,
+            } if name == &db.name && kind == kind_name(db.kind) => {
+                data::load_schema(objs, schema).ok().map(|s| data::Prev {
+                    schema_obj: schema.clone(),
+                    schema: s,
+                    tables: tables.clone(),
+                    digest: digest.clone(),
+                })
+            }
             _ => None,
         })
     })
@@ -127,6 +129,7 @@ fn save_db(
         kind: kind_name(db.kind).into(),
         schema: snap.schema_obj,
         tables: snap.tables,
+        digest: snap.digest,
     })
 }
 
@@ -302,7 +305,22 @@ fn restore_layers(
                     })
                     .take(10)
                     .collect();
-                let seen = data::seen_before(&objs, tables, &older)?;
+                // Only needed to tell new rows from old ones, so not with --exact, and only for
+                // tables that changed since the savepoint.
+                let seen = if keep_new {
+                    let changed: Vec<data::TableState> = tables
+                        .iter()
+                        .filter(|t| {
+                            !cur_tables
+                                .iter()
+                                .any(|c| c.name == t.name && c.root == t.root)
+                        })
+                        .cloned()
+                        .collect();
+                    data::seen_before(&objs, &changed, &older)?
+                } else {
+                    data::Seen::new()
+                };
                 let mut drv = data::connect(project, db)?;
                 let r = data::restore(
                     drv.as_mut(),
