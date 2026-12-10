@@ -108,6 +108,8 @@ undo scan                   # what is not protected yet
 
 Run `undo --help` for the rest.
 
+`undo to` exits 0 when everything came back, and 3 when it finished but something could not (rows skipped, a custom import that failed). The lines marked `!` say what, and the present is always in the safety savepoint it prints first.
+
 ## Offsite copies (optional)
 
 Savepoints live on your machine and work offline, no account needed. If the machine itself is lost, so are they.

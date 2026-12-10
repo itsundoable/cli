@@ -74,7 +74,7 @@ impl Sqlite {
 
     fn schema_of(conn: &Connection) -> Result<Schema> {
         let mut stmt = conn.prepare(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name",
         )?;
         let items = stmt
             .query_map([], |r| {

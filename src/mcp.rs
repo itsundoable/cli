@@ -281,6 +281,11 @@ fn go_to(wanted: &str, exact: bool, only: &[String]) -> Result<String> {
     let project = Project::find()?;
     let mut lines = vec![];
     let r = crate::go_back(&project, wanted, exact, only, &mut |l| lines.push(l))?;
+    if r.problems > 0 {
+        lines.push(
+            "Not everything came back (see the lines marked !). Tell the user exactly what is still missing; do not report this undo as a success.".into(),
+        );
+    }
     lines.push(format!(
         "Tell the user in plain words what came back. To undo this, call undo_to with savepoint \"{}\".",
         r.safety.id

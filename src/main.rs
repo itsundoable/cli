@@ -198,10 +198,11 @@ fn run(command: Command) -> Result<i32> {
             exact,
             only,
         } => {
-            go_back(&Project::find()?, &savepoint, exact, &only, &mut |line| {
+            let r = go_back(&Project::find()?, &savepoint, exact, &only, &mut |line| {
                 println!("{line}")
             })?;
-            Ok(0)
+            // Scripts and agents must not read a partial undo as a success.
+            Ok(if r.problems > 0 { EXIT_INCOMPLETE } else { 0 })
         }
         Command::Run { command } => {
             let project = Project::find()?;
@@ -314,6 +315,9 @@ fn run(command: Command) -> Result<i32> {
 }
 
 /// `undo to`: finds the savepoint (here or offsite), goes back, and tells each step to `say`.
+/// Exit code of `undo to` when it finished but some of the savepoint could not come back.
+const EXIT_INCOMPLETE: i32 = 3;
+
 fn go_back(
     project: &Project,
     wanted: &str,
@@ -368,7 +372,15 @@ fn go_back(
     for note in &r.notes {
         say(format!("{} {note}", ui::warn("!")));
     }
-    say(format!("{} back in {}", ui::ok("✓"), ui::seconds(r.took)));
+    if r.problems > 0 {
+        say(format!(
+            "{} not everything came back, see above. Everything from before is in {}",
+            ui::bad("!"),
+            ui::bold(&r.safety.id)
+        ));
+    } else {
+        say(format!("{} back in {}", ui::ok("✓"), ui::seconds(r.took)));
+    }
     say(ui::dim(&format!(
         "  Changed your mind? undo to {}",
         r.safety.id

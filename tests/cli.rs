@@ -1203,3 +1203,210 @@ fn only_puts_back_the_layers_asked_for() {
     let err = String::from_utf8_lossy(&none.stderr);
     assert!(err.contains("no layer matching dns"), "{err}");
 }
+
+fn sql(d: &Path, batch: &str) {
+    Connection::open(d.join("data/app.db"))
+        .unwrap()
+        .execute_batch(batch)
+        .unwrap();
+}
+
+#[test]
+fn a_new_row_that_reuses_a_freed_id_is_kept() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    ok(d, &["save", "two users"]);
+    // b@x (id 2) is deleted, then saved.
+    sql(d, "DELETE FROM users WHERE id = 2;");
+    let out = ok(d, &["save", "b deleted"]);
+    let b = out.split_whitespace().nth(1).unwrap().to_string();
+    // SQLite hands id 2 to the next signup.
+    sql(d, "INSERT INTO users(email, phone) VALUES ('new@x', '9');");
+    assert_eq!(emails(d), ["a@x", "new@x"]);
+    let out = ok(d, &["to", &b]);
+    assert!(out.contains("1 new kept"), "{out}");
+    assert_eq!(emails(d), ["a@x", "new@x"]);
+}
+
+#[test]
+fn a_row_put_back_by_an_older_savepoint_goes_again() {
+    let tmp = app();
+    let d = tmp.path();
+    ok(d, &["init"]);
+    let a = ok(d, &["save", "two users"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    sql(d, "DELETE FROM users WHERE id = 2;");
+    let b = ok(d, &["save", "b deleted"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    ok(d, &["to", &a]);
+    assert_eq!(emails(d), ["a@x", "b@x"]);
+    // b@x is exactly the row B did not have, so it is not new.
+    ok(d, &["to", &b]);
+    assert_eq!(emails(d), ["a@x"]);
+}
+
+#[test]
+fn tables_whose_name_starts_with_sqlite_are_saved() {
+    let tmp = app();
+    let d = tmp.path();
+    sql(
+        d,
+        "CREATE TABLE sqlitestudio_notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO sqlitestudio_notes(body) VALUES ('keep me');",
+    );
+    ok(d, &["init"]);
+    let id = ok(d, &["save", "notes"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    sql(d, "DELETE FROM sqlitestudio_notes;");
+    ok(d, &["to", &id]);
+    let c = Connection::open(d.join("data/app.db")).unwrap();
+    let body: String = c
+        .query_row("SELECT body FROM sqlitestudio_notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(body, "keep me");
+}
+
+#[test]
+fn an_undo_that_is_not_complete_exits_3() {
+    use serde_json::json;
+    let tmp = app();
+    let d = tmp.path();
+    std::fs::write(d.join(".gitignore"), ".env\ndata/\nstore/\n").unwrap();
+    std::fs::create_dir_all(d.join("store")).unwrap();
+    std::fs::write(d.join("store/1.json"), "{}").unwrap();
+    ok(d, &["init"]);
+    let restore = "test ! -e .git/block && rm -rf store && mkdir store && cp -R {dir}/. store/";
+    let replies = mcp(
+        d,
+        &[call(
+            1,
+            "undo_add_source",
+            json!({"name": "store", "save": "cp -R store/. {dir}/", "restore": restore}),
+        )],
+    );
+    assert!(text(&replies[0]).contains("Test export"), "{replies:?}");
+    let id = ok(d, &["save", "before"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    std::fs::write(d.join("store/1.json"), "{\"broken\":true}").unwrap();
+    std::fs::write(d.join(".git/block"), "").unwrap();
+    let out = undo(d, &["to", &id]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
+    assert!(
+        stdout.contains("did not go back") && stdout.contains("not everything came back"),
+        "{stdout}"
+    );
+    // Everything else still went back.
+    std::fs::remove_file(d.join(".git/block")).unwrap();
+    assert_eq!(undo(d, &["to", &id]).status.code(), Some(0));
+}
+
+/// A role that owns its tables but is not a superuser, like most hosted Postgres. Needs
+/// UNDOABLE_TEST_PG (see postgres_goes_back_and_keeps_new_rows) pointing at a superuser.
+#[test]
+fn postgres_without_superuser_restores_cycles_and_never_rewinds_sequences() {
+    let Ok(base) = std::env::var("UNDOABLE_TEST_PG") else {
+        return;
+    };
+    let name = format!("undoable_owner_{}", std::process::id());
+    let role = format!("undoable_app_{}", std::process::id());
+    let psql = |url: &str, sql: &str| -> String {
+        let out = Command::new("psql")
+            .args([
+                "-X",
+                "-At",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--dbname",
+                url,
+                "-c",
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let admin = format!("{base}postgres");
+    psql(&admin, &format!("DROP DATABASE IF EXISTS {name}"));
+    psql(&admin, &format!("DROP ROLE IF EXISTS {role}"));
+    psql(&admin, &format!("CREATE ROLE {role} LOGIN PASSWORD 'pw'"));
+    psql(&admin, &format!("CREATE DATABASE {name} OWNER {role}"));
+    // postgres://user@host:port/ -> postgres://role:pw@host:port/name
+    let rest = base.split_once("://").unwrap().1;
+    let host = rest.split_once('@').map_or(rest, |(_, h)| h);
+    let url = format!("postgres://{role}:pw@{host}{name}");
+    psql(
+        &url,
+        "CREATE TABLE nodes (id serial PRIMARY KEY, parent int REFERENCES nodes(id), label text);
+        INSERT INTO nodes (parent, label) SELECT CASE WHEN g = 1 THEN NULL ELSE g - 1 END, 'n' || g FROM generate_series(1, 500) g;
+        CREATE TABLE a (id int PRIMARY KEY, b_id int);
+        CREATE TABLE b (id int PRIMARY KEY, a_id int REFERENCES a(id));
+        ALTER TABLE a ADD FOREIGN KEY (b_id) REFERENCES b(id);
+        INSERT INTO a VALUES (1, NULL); INSERT INTO b VALUES (1, 1); UPDATE a SET b_id = 1;",
+    );
+    assert_eq!(
+        psql(
+            &url,
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+        ),
+        "f"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    ok(d, &["init"]);
+    let id = ok(d, &["save", "tree"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+
+    // The agent wipes both, then the app hands out ids 501 and 502.
+    psql(
+        &url,
+        "TRUNCATE nodes, a, b; INSERT INTO nodes (label) VALUES ('x'), ('y'); DELETE FROM nodes;",
+    );
+    let out = undo(d, &["to", &id]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(!stdout.contains("skipped"), "{stdout}");
+    assert_eq!(psql(&url, "SELECT count(*) FROM nodes"), "500");
+    assert_eq!(
+        psql(
+            &url,
+            "SELECT count(*) FROM a JOIN b ON a.b_id = b.id AND b.a_id = a.id"
+        ),
+        "1"
+    );
+    // Foreign keys are back and checked.
+    assert_eq!(
+        psql(
+            &url,
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND convalidated"
+        ),
+        "3"
+    );
+    // The next id is past the ones handed out since the savepoint.
+    assert_eq!(psql(&url, "SELECT nextval('nodes_id_seq')"), "503");
+
+    psql(&admin, &format!("DROP DATABASE {name}"));
+    psql(&admin, &format!("DROP ROLE {role}"));
+}

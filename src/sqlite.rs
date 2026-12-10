@@ -13,7 +13,7 @@ fn q(name: &str) -> String {
 
 fn tables(conn: &Connection, schema: &str) -> Result<Vec<String>> {
     let sql = format!(
-        "SELECT name FROM {schema}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        "SELECT name FROM {schema}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
     );
     let mut stmt = conn.prepare(&sql)?;
     let names = stmt

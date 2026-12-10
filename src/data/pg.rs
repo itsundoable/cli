@@ -42,6 +42,10 @@ const SKIP_SCHEMAS: &[&str] = &[
 pub struct Pg {
     client: postgres::Client,
     triggers_off: Vec<String>,
+    /// Foreign key checks are off for the whole restore (session_replication_role = replica).
+    quiet: bool,
+    /// Foreign keys dropped for the restore, put back before commit: (table, name, definition).
+    fks_off: Vec<(String, String, String)>,
 }
 
 fn qi(s: &str) -> String {
@@ -189,6 +193,8 @@ impl Pg {
         Ok(Self {
             client,
             triggers_off: vec![],
+            quiet: false,
+            fks_off: vec![],
         })
     }
 
@@ -593,6 +599,7 @@ impl Driver for Pg {
         let quiet = self
             .try_sql("SET LOCAL session_replication_role = replica")
             .is_ok();
+        self.quiet = quiet;
         for c in &current.tables {
             if !target.tables.iter().any(|t| t.name == c.name)
                 && let Err(e) = self.try_sql(&format!("DROP TABLE {} CASCADE", c.id))
@@ -764,12 +771,71 @@ impl Driver for Pg {
         self.try_sql(&format!("DELETE FROM {}", t.id))
     }
 
+    /// Without replica mode, foreign keys stay on and reject rows whose parent is not back yet:
+    /// a table that points at itself or two tables that point at each other lose rows. So the
+    /// foreign keys on and into the tables that get writes are dropped for this transaction and
+    /// added back (and checked) in `finish`, before anything is committed.
+    fn before_writes(&mut self, touched: &[&Table], notes: &mut Vec<String>) -> Result<()> {
+        if self.quiet || touched.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = touched.iter().map(|t| t.id.clone()).collect();
+        let rows = self
+            .client
+            .query(
+                "SELECT DISTINCT c.conrelid::regclass::text, c.conname, pg_get_constraintdef(c.oid) \
+                 FROM pg_constraint c, unnest($1::text[]) AS t(id) \
+                 WHERE c.contype = 'f' \
+                   AND (c.conrelid = to_regclass(t.id) OR c.confrelid = to_regclass(t.id))",
+                &[&ids],
+            )
+            .map_err(|e| anyhow::anyhow!("{}", pg_error(&e)))?;
+        for r in rows {
+            let (table, name, def): (String, String, String) = (r.get(0), r.get(1), r.get(2));
+            match self.try_sql(&format!(
+                "ALTER TABLE {table} DROP CONSTRAINT {}",
+                qi(&name)
+            )) {
+                Ok(()) => self.fks_off.push((table, name, def)),
+                // Not the owner: the key stays on, and rows it rejects are retried and reported.
+                Err(e) => {
+                    if notes.len() < 5 {
+                        notes.push(format!(
+                            "foreign key {name} on {table} stays on during the restore ({e}), so rows that need each other may be skipped"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn finish(
         &mut self,
         target: &Schema,
         shapes: &HashMap<String, Shape>,
         notes: &mut Vec<String>,
     ) -> Result<()> {
+        for (table, name, def) in std::mem::take(&mut self.fks_off) {
+            let add = format!("ALTER TABLE {table} ADD CONSTRAINT {} {def}", qi(&name));
+            if self.try_sql(&add).is_ok() {
+                continue;
+            }
+            // Some rows point at rows that are gone (say new rows kept whose parent was not in
+            // the savepoint). Keep the data and the key for new writes, and say so.
+            let unchecked = if def.ends_with("NOT VALID") {
+                add.clone()
+            } else {
+                format!("{add} NOT VALID")
+            };
+            match self.try_sql(&unchecked) {
+                Ok(()) => notes.push(format!(
+                    "foreign key {name} on {table} is back as NOT VALID: some rows point at rows that are gone. Fix them, then run ALTER TABLE {table} VALIDATE CONSTRAINT {}",
+                    qi(&name)
+                )),
+                Err(e) => bail!("could not put foreign key {name} on {table} back: {e}"),
+            }
+        }
         for t in &target.tables {
             match shapes.get(&t.name) {
                 Some(Shape::Empty) => {
@@ -792,18 +858,36 @@ impl Driver for Pg {
                 }
                 _ => {}
             }
-            // Sequences must move past rows that came back with their old ids.
+            // Sequences must move past rows that came back with their old ids, but never go
+            // back: ids handed out since may be stored elsewhere (logs, payments, other systems),
+            // and reusing them would make a new row look like one that was deleted.
             for c in &t.cols {
                 if !matches!(c.ty.as_str(), "integer" | "bigint" | "smallint") {
                     continue;
                 }
                 let sql = format!(
-                    "SELECT setval(s, coalesce((SELECT max({col}) FROM {id}), 1), (SELECT max({col}) FROM {id}) IS NOT NULL) \
-                     FROM pg_get_serial_sequence($1, $2) s WHERE s IS NOT NULL",
+                    "SELECT CASE WHEN m.v IS NOT NULL AND (m.v > q.last_value OR (m.v = q.last_value AND NOT q.is_called)) \
+                     THEN setval(s, m.v, true) END \
+                     FROM pg_get_serial_sequence($1, $2) s, \
+                     LATERAL pg_sequence_last_value(s::regclass) lv, \
+                     LATERAL (SELECT coalesce(lv, (SELECT seqstart FROM pg_sequence WHERE seqrelid = s::regclass)) AS last_value, lv IS NOT NULL AS is_called) q, \
+                     LATERAL (SELECT max({col})::bigint AS v FROM {id}) m \
+                     WHERE s IS NOT NULL",
                     col = qi(&c.name),
                     id = t.id
                 );
-                let _ = self.try_exec(&sql, &[Some(t.id.clone()), Some(c.name.clone())]);
+                let args = [Some(t.id.clone()), Some(c.name.clone())];
+                if self.try_exec(&sql, &args).is_err() {
+                    // No pg_sequence_last_value (before Postgres 10, some compatible servers):
+                    // at least move past the rows that came back.
+                    let sql = format!(
+                        "SELECT setval(s, coalesce((SELECT max({col}) FROM {id}), 1), (SELECT max({col}) FROM {id}) IS NOT NULL) \
+                         FROM pg_get_serial_sequence($1, $2) s WHERE s IS NOT NULL",
+                        col = qi(&c.name),
+                        id = t.id
+                    );
+                    let _ = self.try_exec(&sql, &args);
+                }
             }
         }
         for id in std::mem::take(&mut self.triggers_off) {
@@ -817,6 +901,7 @@ impl Driver for Pg {
 
     fn rollback(&mut self) {
         self.triggers_off.clear();
+        self.fks_off.clear();
         let _ = self.client.batch_execute("ROLLBACK");
     }
 }

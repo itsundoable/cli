@@ -152,6 +152,9 @@ pub struct Restored {
     pub safety: Savepoint,
     pub lines: Vec<(String, String)>,
     pub notes: Vec<String>,
+    /// Layers where something could not come back (rows skipped, objects not recreated, a
+    /// custom import that failed). Zero means everything is as it was in the savepoint.
+    pub problems: u32,
     pub took: Duration,
 }
 
@@ -163,7 +166,44 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
     let target_dir = project.savepoint_dir(&target.id);
     let mut lines = vec![];
     let mut notes = vec![];
+    let mut problems = 0u32;
+    // Layers before a failing one are already back: point at the way out.
+    let r = restore_layers(
+        project,
+        target,
+        &safety,
+        &target_dir,
+        keep_new,
+        &mut lines,
+        &mut notes,
+        &mut problems,
+    );
+    if let Err(e) = r {
+        return Err(e.context(format!(
+            "undo stopped part way. To return to how everything was before it, run: undo to {}",
+            safety.id
+        )));
+    }
+    Ok(Restored {
+        safety,
+        lines,
+        notes,
+        problems,
+        took: start.elapsed(),
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+fn restore_layers(
+    project: &Project,
+    target: &Savepoint,
+    safety: &Savepoint,
+    target_dir: &std::path::Path,
+    keep_new: bool,
+    lines: &mut Vec<(String, String)>,
+    notes: &mut Vec<String>,
+    problems: &mut u32,
+) -> Result<()> {
     for layer in &target.layers {
         match layer {
             Layer::Code { commit, .. } => {
@@ -193,7 +233,7 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                 }
             }
             Layer::Env { files } => {
-                let changed = envfiles::restore(project, &target_dir, files)?;
+                let changed = envfiles::restore(project, target_dir, files)?;
                 lines.push((
                     "env".into(),
                     if changed.is_empty() {
@@ -204,17 +244,20 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                 ));
             }
             Layer::Files { .. } => {
-                let (msg, n) = files::go_to(project, layer, &safety)?;
+                let (msg, n) = files::go_to(project, layer, safety)?;
                 lines.push(("files".into(), msg));
                 notes.extend(n);
             }
-            Layer::Custom { name, .. } => match custom::go_to(project, layer, &safety) {
+            Layer::Custom { name, .. } => match custom::go_to(project, layer, safety) {
                 Ok((msg, n)) => {
                     lines.push((format!("custom {name}"), msg));
                     notes.extend(n);
                 }
                 // The rest has gone back already; say what failed instead of stopping half way.
-                Err(e) => notes.push(format!("custom {name} did not go back: {e:#}")),
+                Err(e) => {
+                    *problems += 1;
+                    notes.push(format!("custom {name} did not go back: {e:#}"));
+                }
             },
             Layer::Data {
                 name,
@@ -292,6 +335,9 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                 if r.skipped > 0 {
                     msg += &format!(", {} skipped", r.skipped);
                 }
+                if r.skipped > 0 || !r.notes.is_empty() {
+                    *problems += 1;
+                }
                 lines.push((format!("db {name}"), msg));
                 for n in r.notes {
                     notes.push(format!("{name}: {n}"));
@@ -321,6 +367,7 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     "restored exactly, new rows dropped".into()
                 };
                 if r.skipped > 0 {
+                    *problems += 1;
                     msg += &format!(", {} skipped because their key was taken", r.skipped);
                 }
                 lines.push((format!("db {name}"), msg));
@@ -367,6 +414,7 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
                     },
                 ));
                 if r.skipped_tables > 0 {
+                    *problems += 1;
                     notes.push(format!(
                         "{name}: new rows in {} tables could not come back because they point at rows the savepoint does not have. They are in the safety savepoint {}.",
                         r.skipped_tables, safety.id
@@ -375,10 +423,5 @@ pub fn go_to(project: &Project, target: &Savepoint, keep_new: bool) -> Result<Re
             }
         }
     }
-    Ok(Restored {
-        safety,
-        lines,
-        notes,
-        took: start.elapsed(),
-    })
+    Ok(())
 }

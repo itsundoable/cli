@@ -198,6 +198,10 @@ pub trait Driver {
     fn update(&mut self, t: &Table, row: &[Val]) -> Result<()>;
     fn delete(&mut self, t: &Table, keys: &[Vec<Val>]) -> Result<()>;
     fn clear(&mut self, t: &Table) -> Result<()>;
+    /// Called once before any row is written, with the tables that will get writes.
+    fn before_writes(&mut self, _touched: &[&Table], _notes: &mut Vec<String>) -> Result<()> {
+        Ok(())
+    }
     /// Indexes, foreign keys, views, sequences. Then commits.
     fn finish(
         &mut self,
@@ -475,9 +479,16 @@ struct Work {
     clear: bool,
 }
 
-/// Keys per table that earlier savepoints had but `target` does not: rows deleted before the
-/// savepoint. If they are back now, they are not new, so going back removes them again.
-pub type Seen = HashMap<String, HashSet<Vec<u8>>>;
+/// Rows per table that earlier savepoints had but `target` does not: rows deleted before the
+/// savepoint. Each key maps to hashes of the values it had then. A row that is back now with
+/// one of those values was put back (say by going to an older savepoint), so it is not new and
+/// going back removes it again. A row that reuses the key with other values is new data (an
+/// `INTEGER PRIMARY KEY` or a sequence hands out freed ids again) and is kept.
+pub type Seen = HashMap<String, HashMap<Vec<u8>, HashSet<[u8; 32]>>>;
+
+fn value_hash(v: &[u8]) -> [u8; 32] {
+    *blake3::hash(v).as_bytes()
+}
 
 pub fn seen_before(
     objs: &Objects,
@@ -494,8 +505,12 @@ pub fn seen_before(
                 continue;
             }
             for ch in tree::diff(objs, &o.root, &t.root)? {
-                if ch.b.is_none() {
-                    seen.entry(t.name.clone()).or_default().insert(ch.key);
+                if let (Some(a), None) = (&ch.a, &ch.b) {
+                    seen.entry(t.name.clone())
+                        .or_default()
+                        .entry(ch.key)
+                        .or_default()
+                        .insert(value_hash(a));
                 }
             }
         }
@@ -545,9 +560,14 @@ fn restore_inner(
             .find(|c| c.name == t.name)
             .zip(cstates.iter().find(|s| s.name == t.name));
         let shape = shapes.get(&t.name).copied().unwrap_or(Shape::Empty);
-        let empty = HashSet::new();
-        let old = seen.get(&t.name).unwrap_or(&empty);
-        let is_new = |key: &[u8]| keep_new && !old.contains(key);
+        let old = seen.get(&t.name);
+        // New unless this exact row was in an earlier savepoint and deleted before the target.
+        let is_new = |key: &[u8], value: &[u8]| {
+            keep_new
+                && !old
+                    .and_then(|o| o.get(key))
+                    .is_some_and(|h| h.contains(&value_hash(value)))
+        };
         let mut w = Work::default();
         match (shape, cur) {
             (Shape::Empty, cur) | (_, cur @ None) => {
@@ -562,7 +582,7 @@ fn restore_inner(
                 if keep_new && let Some((ct, cst)) = cur {
                     for ch in tree::diff(objs, &tstate.root, &cst.root)? {
                         if let (None, Some(b)) = (&ch.a, &ch.b) {
-                            if t.pk.is_empty() || !is_new(&ch.key) {
+                            if t.pk.is_empty() || !is_new(&ch.key, b) {
                                 continue;
                             }
                             w.inserts.push(project(&decode(b)?, ct, t));
@@ -591,7 +611,7 @@ fn restore_inner(
                             (Some(a), None) => w.inserts.push((all.clone(), decode(&a)?)),
                             (Some(a), Some(_)) => w.updates.push(decode(&a)?),
                             (None, Some(b)) => {
-                                if is_new(&ch.key) {
+                                if is_new(&ch.key, &b) {
                                     out.kept += 1;
                                 } else {
                                     let row = decode(&b)?;
@@ -613,6 +633,15 @@ fn restore_inner(
         }
         work.push((t, w));
     }
+
+    let touched: Vec<&Table> = work
+        .iter()
+        .filter(|(_, w)| {
+            w.clear || !w.deletes.is_empty() || !w.inserts.is_empty() || !w.updates.is_empty()
+        })
+        .map(|(t, _)| *t)
+        .collect();
+    drv.before_writes(&touched, &mut out.notes)?;
 
     // Children lose rows before their parents, parents get rows before their children.
     for (t, w) in work.iter().rev() {
