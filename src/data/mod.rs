@@ -148,6 +148,10 @@ pub struct Table {
     /// Other tables inherit from this one, so its own rows are read and written with ONLY.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only: bool,
+    /// Always put back exactly as saved, rows created since included: the table belongs to
+    /// something larger (a full text index) and mixing old and new rows would corrupt it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 impl Table {
@@ -802,6 +806,7 @@ fn restore_inner(
             continue;
         }
         let old = seen.get(&t.name);
+        let keep_new = keep_new && !t.exact;
         // New unless this exact row was in an earlier savepoint and deleted before the target.
         let is_new = |key: &[u8], value: &[u8]| {
             keep_new
@@ -1010,7 +1015,13 @@ pub fn schema_changes<'a>(then: &'a Schema, now: &'a Schema) -> Vec<String> {
                     .find(|e| e.0 == k && e.1 == name)
                     .map(|e| e.2.as_str())
             };
-            if let Some(w) = word(get(&then.extra), get(&now.extra)) {
+            let (a, b) = (get(&then.extra), get(&now.extra));
+            // Counters only move forward and are not schema; settings saved by older versions
+            // are not there to compare.
+            if k == "sequence" || (k == "pragma" && (a.is_none() || b.is_none())) {
+                continue;
+            }
+            if let Some(w) = word(a, b) {
                 out.push(format!("{k} {name} {w}"));
             }
         }

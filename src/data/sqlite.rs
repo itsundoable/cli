@@ -92,6 +92,7 @@ impl Sqlite {
             .filter(|i| i.0 == "table" && i.3.to_uppercase().starts_with("CREATE VIRTUAL"))
             .map(|i| i.1.clone())
             .collect();
+        let shadows = shadow_tables(conn, &virtuals);
         for (kind, name, table, sql) in &items {
             if kind != "table" {
                 if virtuals.contains(table) {
@@ -101,8 +102,13 @@ impl Sqlite {
                 continue;
             }
             if virtuals.contains(name) {
+                // Made again as a whole; its rows live in its shadow tables.
+                schema
+                    .extra
+                    .push(("virtual".into(), name.clone(), sql.clone()));
                 continue;
             }
+            let shadow = shadows.contains(name);
             let mut cols = vec![];
             let mut pk: Vec<(i64, usize)> = vec![];
             let mut info = conn.prepare(&format!("PRAGMA table_xinfo({})", q(name)))?;
@@ -162,11 +168,30 @@ impl Sqlite {
                 cols,
                 pk,
                 refs,
-                create: vec![sql.clone()],
+                // A shadow table is made by its virtual table, never on its own.
+                create: if shadow { vec![] } else { vec![sql.clone()] },
                 after: vec![],
                 sig: norm(sql),
+                exact: shadow,
                 ..Default::default()
             });
+        }
+        for p in ["user_version", "application_id"] {
+            let v: i64 = conn.query_row(&format!("PRAGMA {p}"), [], |r| r.get(0))?;
+            schema
+                .extra
+                .push(("pragma".into(), p.into(), v.to_string()));
+        }
+        // AUTOINCREMENT counters.
+        if let Ok(mut st) = conn.prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name") {
+            let seqs = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (name, seq) in seqs {
+                schema
+                    .extra
+                    .push(("sequence".into(), name, seq.to_string()));
+            }
         }
         Ok(schema)
     }
@@ -184,6 +209,31 @@ impl Sqlite {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// The tables a virtual table (full text search, R-tree) keeps its data in.
+fn shadow_tables(conn: &Connection, virtuals: &[String]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if virtuals.is_empty() {
+        return out;
+    }
+    if let Ok(mut st) =
+        conn.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'")
+        && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0))
+    {
+        out.extend(rows.flatten());
+    }
+    // Modules this build does not know still use these names.
+    const SUFFIXES: &[&str] = &[
+        "data", "idx", "content", "docsize", "config", "segments", "segdir", "stat", "node",
+        "rowid", "parent",
+    ];
+    for v in virtuals {
+        for s in SUFFIXES {
+            out.insert(format!("{v}_{s}"));
+        }
+    }
+    out
 }
 
 impl Driver for Sqlite {
@@ -295,15 +345,55 @@ impl Driver for Sqlite {
                 ))?;
             }
         }
+        // Virtual tables first: they make their shadow tables, which hold the rows.
+        let virt = |s: &Schema| -> Vec<(String, String)> {
+            s.extra
+                .iter()
+                .filter(|e| e.0 == "virtual")
+                .map(|e| (e.1.clone(), norm(&e.2)))
+                .collect()
+        };
+        let (want, have) = (virt(target), virt(&live));
+        for v in have.iter().filter(|v| !want.contains(v)) {
+            conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", q(&v.0)))?;
+        }
+        let mut made: Vec<String> = vec![];
+        for (k, name, sql) in &target.extra {
+            if k == "virtual" && !have.contains(&(name.clone(), norm(sql))) {
+                conn.execute_batch(sql)
+                    .with_context(|| format!("could not create table {name}"))?;
+                made.push(name.clone());
+            }
+        }
+        let live = if made.is_empty() && have.iter().all(|v| want.contains(v)) {
+            live
+        } else {
+            Self::schema_of(conn)?
+        };
         let mut shapes = HashMap::new();
         for t in &live.tables {
-            if !target.tables.iter().any(|x| x.name == t.name) {
+            if !t.exact && !target.tables.iter().any(|x| x.name == t.name) {
                 conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", t.id))?;
             }
         }
         for t in &target.tables {
             let now = live.tables.iter().find(|x| x.name == t.name);
             let was = current.tables.iter().find(|x| x.name == t.name);
+            if t.exact {
+                // A shadow table of a virtual table made just now holds its first rows (the
+                // module's settings): they are replaced by the saved ones.
+                let fresh = made.iter().any(|v| t.name.starts_with(&format!("{v}_")));
+                let shape = match now {
+                    Some(n) if !fresh && n.sig == t.sig && was.is_some() => Shape::Same,
+                    Some(_) => {
+                        conn.execute_batch(&format!("DELETE FROM {}", t.id))?;
+                        Shape::Empty
+                    }
+                    None => Shape::Gone,
+                };
+                shapes.insert(t.name.clone(), shape);
+                continue;
+            }
             let shape = match now {
                 Some(n) if n.sig == t.sig && was.is_some() => Shape::Same,
                 Some(_) => {
@@ -439,6 +529,30 @@ impl Driver for Sqlite {
                 if let Err(e) = conn.execute_batch(sql) {
                     notes.push(format!("{kind} {name} could not come back: {e}"));
                 }
+            }
+        }
+        for (k, name, v) in &target.extra {
+            let Ok(n) = v.parse::<i64>() else { continue };
+            match k.as_str() {
+                "pragma" if name == "user_version" || name == "application_id" => {
+                    conn.execute_batch(&format!("PRAGMA {name} = {n}"))?;
+                }
+                // Never back: AUTOINCREMENT promises an id is not handed out twice.
+                "sequence" => {
+                    let set = conn
+                        .execute(
+                            "UPDATE sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1",
+                            rusqlite::params![name, n],
+                        )
+                        .unwrap_or(0);
+                    if set == 0 {
+                        let _ = conn.execute(
+                            "INSERT INTO sqlite_sequence (name, seq) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                            rusqlite::params![name, n],
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         conn.execute_batch("COMMIT")?;

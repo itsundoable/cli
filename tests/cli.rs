@@ -499,6 +499,9 @@ fn postgres_goes_back_and_keeps_new_rows() {
     psql("postgres", &format!("DROP DATABASE {name}"));
 }
 
+/// The MySQL tests share one database, and an undo puts all of it back.
+static MYSQL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Needs a disposable MySQL database: UNDOABLE_TEST_MYSQL=mysql://user:pass@host:port/db (its tables are replaced).
 #[test]
 fn mysql_goes_back_and_keeps_new_rows() {
@@ -506,6 +509,7 @@ fn mysql_goes_back_and_keeps_new_rows() {
     let Ok(url) = std::env::var("UNDOABLE_TEST_MYSQL") else {
         return;
     };
+    let _one = MYSQL.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = mysql::Conn::new(mysql::Opts::from_url(&url).unwrap()).unwrap();
     let mut sql = |q: &str| -> Vec<String> {
         c.query::<Option<String>, _>(q)
@@ -1630,4 +1634,166 @@ fn postgres_schema_objects_come_back() {
     assert_eq!(psql(&name, "SELECT count(*) FROM ONLY parent"), "1");
     assert!(ok(d, &["verify"]).contains("every block intact"));
     psql("postgres", &format!("DROP DATABASE {name}"));
+}
+
+/// MySQL triggers come back and do not fire while rows are put back, and a table rebuilt
+/// for a new shape keeps the foreign keys that point at it. Needs UNDOABLE_TEST_MYSQL.
+#[test]
+fn mysql_triggers_and_rebuilt_tables() {
+    use mysql::prelude::Queryable;
+    let Ok(url) = std::env::var("UNDOABLE_TEST_MYSQL") else {
+        return;
+    };
+    let _one = MYSQL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = mysql::Conn::new(mysql::Opts::from_url(&url).unwrap()).unwrap();
+    let mut sql = |q: &str| -> Vec<String> {
+        c.query::<Option<String>, _>(q)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.unwrap_or_default())
+            .collect()
+    };
+    sql("SET FOREIGN_KEY_CHECKS = 0");
+    sql("DROP TABLE IF EXISTS orders, users, notes, audit, extra");
+    sql("SET FOREIGN_KEY_CHECKS = 1");
+    sql("CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(50) NOT NULL)");
+    sql(
+        "CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, total INT, CONSTRAINT orders_user FOREIGN KEY (user_id) REFERENCES users(id))",
+    );
+    sql("CREATE TABLE audit (n INT)");
+    sql(
+        "CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW INSERT INTO audit VALUES (NEW.id)",
+    );
+    sql(
+        "CREATE TRIGGER users_lower BEFORE INSERT ON users FOR EACH ROW SET NEW.email = LOWER(NEW.email)",
+    );
+    sql("INSERT INTO users VALUES (1, 'A@x'), (2, 'b@x')");
+    sql("INSERT INTO orders VALUES (1, 1, 10), (2, 2, 20)");
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    ok(d, &["init"]);
+    let id = ok(d, &["save", "before"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+
+    sql("DELETE FROM orders");
+    sql("DROP TRIGGER orders_audit");
+    sql("DROP TRIGGER users_lower");
+    sql("ALTER TABLE users ADD COLUMN nick TEXT");
+    sql("UPDATE users SET email = 'gone'");
+    sql("CREATE TABLE extra (id INT PRIMARY KEY)");
+    let audit_before: Vec<String> = sql("SELECT COUNT(*) FROM audit");
+
+    let out = ok(d, &["to", &id]);
+    assert_eq!(sql("SELECT COUNT(*) FROM audit"), audit_before, "{out}");
+    assert_eq!(
+        sql(
+            "SELECT GROUP_CONCAT(TRIGGER_NAME ORDER BY TRIGGER_NAME) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()"
+        ),
+        vec!["orders_audit,users_lower".to_string()]
+    );
+    assert_eq!(
+        sql("SELECT GROUP_CONCAT(CONCAT(id, email) ORDER BY id) FROM users"),
+        vec!["1a@x,2b@x".to_string()]
+    );
+    assert_eq!(
+        sql(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'nick'"
+        ),
+        vec!["0".to_string()]
+    );
+    assert_eq!(
+        sql(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME = 'extra' OR TABLE_NAME LIKE '\\_\\_undoable%')"
+        ),
+        vec!["0".to_string()]
+    );
+    assert_eq!(
+        sql(
+            "SELECT REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'orders_user'"
+        ),
+        vec!["users".to_string()]
+    );
+    assert_eq!(
+        sql("SELECT GROUP_CONCAT(total ORDER BY id) FROM orders"),
+        vec!["10,20".to_string()]
+    );
+    // The triggers work again.
+    sql("INSERT INTO orders VALUES (3, 1, 5)");
+    assert_eq!(
+        sql("SELECT COUNT(*) FROM audit WHERE n = 3"),
+        vec!["1".to_string()]
+    );
+    sql("SET FOREIGN_KEY_CHECKS = 0");
+    sql("DROP TABLE IF EXISTS orders, users, audit");
+}
+
+#[test]
+fn sqlite_full_text_search_version_and_counters_come_back() {
+    let tmp = app();
+    let d = tmp.path();
+    sql(
+        d,
+        "CREATE VIRTUAL TABLE docs USING fts5(body);
+        INSERT INTO docs(rowid, body) VALUES (1, 'red apple'), (2, 'green pear'), (3, 'red wine');
+        CREATE TABLE logs(id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT);
+        INSERT INTO logs(msg) VALUES ('a'), ('b'), ('c');
+        PRAGMA user_version = 3;",
+    );
+    ok(d, &["init"]);
+    let id = ok(d, &["save", "before"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let c = || Connection::open(d.join("data/app.db")).unwrap();
+    let search = |w: &str| -> String {
+        c().query_row(
+            "SELECT coalesce(group_concat(rowid, ','), '') FROM (SELECT rowid FROM docs WHERE docs MATCH ?1 ORDER BY rowid)",
+            [w],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let check = || {
+        c().execute_batch("INSERT INTO docs(docs) VALUES ('integrity-check')")
+            .unwrap();
+    };
+
+    // Rows changed and added: the index goes back exactly, new rows included.
+    sql(
+        d,
+        "DELETE FROM docs WHERE rowid = 1; INSERT INTO docs(rowid, body) VALUES (4, 'red car'); PRAGMA user_version = 4;",
+    );
+    ok(d, &["to", &id]);
+    assert_eq!(search("red"), "1,3");
+    check();
+    let uv: i64 = c()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(uv, 3);
+
+    // The whole search table dropped, and the counted table with it.
+    sql(d, "DROP TABLE docs; DROP TABLE logs;");
+    ok(d, &["to", &id]);
+    assert_eq!(search("red"), "1,3");
+    assert_eq!(search("pear"), "2");
+    check();
+    let seq: i64 = c()
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'logs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq, 3);
+    sql(d, "INSERT INTO logs(msg) VALUES ('d')");
+    let next: i64 = c()
+        .query_row("SELECT max(id) FROM logs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(next, 4);
+    assert!(ok(d, &["verify"]).contains("every block intact"));
 }

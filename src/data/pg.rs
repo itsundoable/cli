@@ -865,6 +865,7 @@ impl Pg {
                 sig: raw.sig.join("\n"),
                 parts: Some(raw.parts),
                 only: raw.only,
+                exact: false,
             });
         }
         schema.extra = self.objects(&skip)?;

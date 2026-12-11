@@ -1,7 +1,9 @@
 //! MySQL and everything that speaks its protocol: MariaDB, PlanetScale, TiDB, Vitess, Aurora.
 //!
-//! MySQL cannot undo schema changes inside a transaction, so tables whose shape changed are
-//! created again from the savepoint first, then all rows go in inside one transaction.
+//! MySQL cannot undo schema changes inside a transaction. So a table whose shape changed is
+//! built next to the live one under another name, filled inside the same transaction as every
+//! other row, and only after commit swapped in with one atomic RENAME. If anything fails before
+//! that, the live tables are as they were.
 
 use super::{BUCKETS, Col, Driver, Schema, Shape, Table, Val};
 use anyhow::{Context, Result};
@@ -11,6 +13,62 @@ use std::collections::HashMap;
 
 pub struct Mysql {
     conn: Conn,
+    /// Tables built next to the live ones: (name, temporary name, foreign keys to add after
+    /// the swap). Foreign key names are unique per database, so they cannot exist twice.
+    shadow: Vec<(String, String, Vec<String>)>,
+    /// Tables that are new since the savepoint, removed at the swap.
+    gone: Vec<String>,
+    /// Triggers switched off for the restore: (table, name, SQL to create it).
+    triggers_off: Vec<(String, String, String)>,
+}
+
+/// Tables of Undoable's own, left behind only if a restore was cut off.
+const OWN: &str = "__undoable_";
+
+/// A name for the table built in place of `name`. Names are at most 64 characters.
+fn shadow_name(name: &str, what: &str) -> String {
+    let full = format!("{OWN}{what}_{name}");
+    if full.len() <= 64 {
+        full
+    } else {
+        let h = blake3::hash(name.as_bytes()).to_hex();
+        format!("{OWN}{what}_{}", h.as_str().get(..32).unwrap_or(""))
+    }
+}
+
+/// The foreign key clauses of a CREATE TABLE as MySQL prints it, one per line.
+fn fk_lines(ddl: &str) -> Vec<String> {
+    ddl.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("CONSTRAINT ") && l.contains(" FOREIGN KEY "))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect()
+}
+
+/// The CREATE TABLE under another name and without its foreign keys.
+fn shadow_ddl(ddl: &str, name: &str, shadow: &str) -> String {
+    let head = format!("CREATE TABLE {}", qi(name));
+    let ddl = match ddl.strip_prefix(&head) {
+        Some(rest) => format!("CREATE TABLE {}{rest}", qi(shadow)),
+        None => ddl.to_string(),
+    };
+    let mut lines: Vec<String> = vec![];
+    for l in ddl.lines() {
+        let t = l.trim();
+        if t.starts_with("CONSTRAINT ") && t.contains(" FOREIGN KEY ") {
+            continue;
+        }
+        if t.starts_with(')')
+            && let Some(prev) = lines.last_mut()
+        {
+            // The clause before the closing parenthesis has no comma.
+            if let Some(p) = prev.strip_suffix(',') {
+                *prev = p.to_string();
+            }
+        }
+        lines.push(l.to_string());
+    }
+    lines.join("\n")
 }
 
 fn qi(s: &str) -> String {
@@ -133,7 +191,12 @@ impl Mysql {
             };
             anyhow::anyhow!("could not connect to MySQL: {e}{hint}")
         })?;
-        let mut me = Self { conn };
+        let mut me = Self {
+            conn,
+            shadow: vec![],
+            gone: vec![],
+            triggers_off: vec![],
+        };
         me.conn.query_drop("SET NAMES utf8mb4")?;
         me.conn.query_drop("SET time_zone = '+00:00'")?;
         Ok(me)
@@ -173,6 +236,39 @@ impl Mysql {
         }
     }
 
+    /// Where rows of `t` go during a restore: its temporary table when it is being built again.
+    fn tid(&self, t: &Table) -> String {
+        self.shadow
+            .iter()
+            .find(|s| s.0 == t.name)
+            .map(|s| qi(&s.1))
+            .unwrap_or_else(|| t.id.clone())
+    }
+
+    /// Triggers as (table, name, SQL that creates it), in the order they fire.
+    fn triggers(&mut self) -> Result<Vec<(String, String, String)>> {
+        Ok(self
+            .strings(
+                "SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT \
+                 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() \
+                 ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
+            )?
+            .into_iter()
+            .map(|r| {
+                let g = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                let sql = format!(
+                    "CREATE TRIGGER {} {} {} ON {} FOR EACH ROW {}",
+                    qi(&g(1)),
+                    g(2),
+                    g(3),
+                    qi(&g(0)),
+                    g(4)
+                );
+                (g(0), g(1), sql)
+            })
+            .collect())
+    }
+
     fn pk_expr(t: &Table) -> String {
         let pk: Vec<String> = t.pk.iter().map(|&i| qi(&t.cols[i].name)).collect();
         format!("CRC32(CONCAT_WS(0x1f, {})) % {BUCKETS}", pk.join(", "))
@@ -206,7 +302,9 @@ impl Driver for Mysql {
             )?
             .into_iter()
             .filter_map(|r| r.into_iter().next().flatten())
+            .filter(|n| !n.starts_with(OWN))
             .collect();
+        let triggers = self.triggers()?;
         let cols = self.strings(
             "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, EXTRA, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION",
         )?;
@@ -260,14 +358,30 @@ impl Driver for Mysql {
             let ddl = norm_create(&ddl);
             schema.tables.push(Table {
                 id: qi(&name),
-                name,
+                name: name.clone(),
                 cols: data,
                 pk,
                 refs: tref,
                 sig: ddl.clone(),
                 create: vec![ddl],
                 after: vec![],
-                ..Default::default()
+                parts: Some(
+                    triggers
+                        .iter()
+                        .filter(|tr| tr.0 == name)
+                        .enumerate()
+                        // Numbered so they are made again in the order they fire.
+                        .map(|(i, tr)| {
+                            (
+                                format!("trigger {i:03} {}", tr.1),
+                                tr.2.clone(),
+                                format!("DROP TRIGGER IF EXISTS {}", qi(&tr.1)),
+                            )
+                        })
+                        .collect(),
+                ),
+                only: false,
+                exact: false,
             });
         }
         Ok(schema)
@@ -342,26 +456,36 @@ impl Driver for Mysql {
         _notes: &mut Vec<String>,
     ) -> Result<HashMap<String, Shape>> {
         self.conn.query_drop("SET FOREIGN_KEY_CHECKS = 0")?;
-        for c in &current.tables {
-            if !target.tables.iter().any(|t| t.name == c.name) {
-                self.conn
-                    .query_drop(format!("DROP TABLE IF EXISTS {}", c.id))?;
-            }
+        // A restore that was cut off may have left its tables behind.
+        let left: Vec<String> = self
+            .strings(&format!(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE '{}%'",
+                OWN.replace('_', "\\\\_")
+            ))?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect();
+        for t in left {
+            self.conn
+                .query_drop(format!("DROP TABLE IF EXISTS {}", qi(&t)))?;
         }
+        self.gone = current
+            .tables
+            .iter()
+            .filter(|c| !target.tables.iter().any(|t| t.name == c.name))
+            .map(|c| c.name.clone())
+            .collect();
         let mut shapes = HashMap::new();
         for t in &target.tables {
             let shape = match current.tables.iter().find(|c| c.name == t.name) {
                 Some(c) if c.sig == t.sig => Shape::Same,
-                other => {
-                    if other.is_some() {
-                        self.conn
-                            .query_drop(format!("DROP TABLE IF EXISTS {}", t.id))?;
-                    }
-                    for s in &t.create {
-                        self.conn
-                            .query_drop(s)
-                            .with_context(|| format!("could not create table {}", t.name))?;
-                    }
+                _ => {
+                    let tmp = shadow_name(&t.name, "new");
+                    let ddl = t.create.first().context("no table definition")?;
+                    self.conn
+                        .query_drop(shadow_ddl(ddl, &t.name, &tmp))
+                        .with_context(|| format!("could not create table {}", t.name))?;
+                    self.shadow.push((t.name.clone(), tmp, fk_lines(ddl)));
                     Shape::Empty
                 }
             };
@@ -371,12 +495,38 @@ impl Driver for Mysql {
         Ok(shapes)
     }
 
+    /// Triggers would fire for every restored row (an audit table filling up, a counter
+    /// moving), so the ones on tables that get writes are dropped and made again in `finish`.
+    fn before_writes(&mut self, touched: &[&Table], _notes: &mut Vec<String>) -> Result<()> {
+        let names: Vec<&str> = touched
+            .iter()
+            .filter(|t| !self.shadow.iter().any(|s| s.0 == t.name))
+            .map(|t| t.name.as_str())
+            .collect();
+        let off: Vec<_> = self
+            .triggers()?
+            .into_iter()
+            .filter(|tr| names.contains(&tr.0.as_str()))
+            .collect();
+        if off.is_empty() {
+            return Ok(());
+        }
+        // Dropping a trigger commits; nothing was written yet, so start again after.
+        for (_, name, _) in &off {
+            self.conn
+                .query_drop(format!("DROP TRIGGER IF EXISTS {}", qi(name)))?;
+        }
+        self.triggers_off = off;
+        self.conn.query_drop("START TRANSACTION")?;
+        Ok(())
+    }
+
     fn insert(&mut self, t: &Table, cols: &[usize], rows: &[Vec<Val>]) -> Result<()> {
         let names: Vec<String> = cols.iter().map(|&i| qi(&t.cols[i].name)).collect();
         let one = format!("({})", vec!["?"; cols.len()].join(", "));
         let sql = format!(
             "INSERT INTO {} ({}) VALUES {}",
-            t.id,
+            self.tid(t),
             names.join(", "),
             vec![one; rows.len()].join(", ")
         );
@@ -390,7 +540,7 @@ impl Driver for Mysql {
         }
         let sql = format!(
             "UPDATE {} SET {} WHERE {}",
-            t.id,
+            self.tid(t),
             set.iter()
                 .map(|&i| format!("{} = ?", qi(&t.cols[i].name)))
                 .collect::<Vec<_>>()
@@ -408,12 +558,53 @@ impl Driver for Mysql {
         self.try_exec(&sql, params)
     }
 
+    fn update_many(&mut self, t: &Table, rows: &[Vec<Val>]) -> Result<()> {
+        if let [row] = rows {
+            return self.update(t, row);
+        }
+        let set: Vec<usize> = (0..t.cols.len()).filter(|i| !t.pk.contains(i)).collect();
+        if set.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        // UPDATE t JOIN (SELECT ? AS c0, ? AS c1 UNION ALL SELECT ?, ? ...) v ON t.pk = v.c0 SET ...
+        let cols: Vec<usize> = t.pk.iter().chain(set.iter()).copied().collect();
+        let first = (0..cols.len())
+            .map(|k| format!("? AS c{k}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rest = format!("SELECT {}", vec!["?"; cols.len()].join(", "));
+        let mut selects = vec![format!("SELECT {first}")];
+        selects.extend(std::iter::repeat_n(rest, rows.len() - 1));
+        let on: Vec<String> =
+            t.pk.iter()
+                .enumerate()
+                .map(|(k, &i)| format!("x.{} = v.c{k}", qi(&t.cols[i].name)))
+                .collect();
+        let sets: Vec<String> = set
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| format!("x.{} = v.c{}", qi(&t.cols[i].name), t.pk.len() + k))
+            .collect();
+        let sql = format!(
+            "UPDATE {} AS x JOIN ({}) AS v ON {} SET {}",
+            self.tid(t),
+            selects.join(" UNION ALL "),
+            on.join(" AND "),
+            sets.join(", ")
+        );
+        let params = rows
+            .iter()
+            .flat_map(|r| cols.iter().map(|&i| to_value(&r[i])))
+            .collect();
+        self.try_exec(&sql, params)
+    }
+
     fn delete(&mut self, t: &Table, keys: &[Vec<Val>]) -> Result<()> {
         let cols: Vec<String> = t.pk.iter().map(|&i| qi(&t.cols[i].name)).collect();
         let one = format!("({})", vec!["?"; cols.len()].join(", "));
         let sql = format!(
             "DELETE FROM {} WHERE ({}) IN ({})",
-            t.id,
+            self.tid(t),
             cols.join(", "),
             vec![one; keys.len()].join(", ")
         );
@@ -421,24 +612,168 @@ impl Driver for Mysql {
     }
 
     fn clear(&mut self, t: &Table) -> Result<()> {
-        self.conn.query_drop(format!("DELETE FROM {}", t.id))?;
+        let id = self.tid(t);
+        self.conn.query_drop(format!("DELETE FROM {id}"))?;
         Ok(())
     }
 
     fn finish(
         &mut self,
-        _target: &Schema,
+        target: &Schema,
         _shapes: &HashMap<String, Shape>,
-        _notes: &mut Vec<String>,
+        notes: &mut Vec<String>,
     ) -> Result<()> {
         self.conn.query_drop("COMMIT")?;
-        self.conn.query_drop("SET FOREIGN_KEY_CHECKS = 1")?;
-        Ok(())
+        let result = self
+            .swap(notes)
+            .and_then(|()| self.put_triggers_back(target, notes));
+        let _ = self.conn.query_drop("SET FOREIGN_KEY_CHECKS = 1");
+        result
     }
 
     fn rollback(&mut self) {
         let _ = self.conn.query_drop("ROLLBACK");
+        for (_, tmp, _) in std::mem::take(&mut self.shadow) {
+            let _ = self
+                .conn
+                .query_drop(format!("DROP TABLE IF EXISTS {}", qi(&tmp)));
+        }
+        self.gone.clear();
+        for (_, _, sql) in std::mem::take(&mut self.triggers_off) {
+            let _ = self.conn.query_drop(sql);
+        }
         let _ = self.conn.query_drop("SET FOREIGN_KEY_CHECKS = 1");
+    }
+}
+
+impl Mysql {
+    /// Puts the rebuilt tables in place of the live ones in one RENAME, and removes the tables
+    /// that are new since the savepoint. Foreign keys follow a renamed table, so the ones that
+    /// point at a swapped table are taken off first and put back after, by name.
+    fn swap(&mut self, notes: &mut Vec<String>) -> Result<()> {
+        let shadow = std::mem::take(&mut self.shadow);
+        let gone = std::mem::take(&mut self.gone);
+        if shadow.is_empty() && gone.is_empty() {
+            return Ok(());
+        }
+        let live: Vec<String> = self
+            .strings(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
+            )?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect();
+        let swapped: Vec<&str> = shadow.iter().map(|s| s.0.as_str()).collect();
+        let leaving: Vec<&str> = swapped
+            .iter()
+            .copied()
+            .chain(gone.iter().map(String::as_str))
+            .collect();
+        // Foreign keys of other tables that point at a swapped table.
+        let mut readd: Vec<(String, String)> = vec![];
+        let refs = self.strings(
+            "SELECT TABLE_NAME, CONSTRAINT_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()",
+        )?;
+        let mut children: Vec<(String, String)> = vec![];
+        for r in refs {
+            let g = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+            if swapped.contains(&g(2).as_str()) && !leaving.contains(&g(0).as_str()) {
+                children.push((g(0), g(1)));
+            }
+        }
+        for (child, fk) in children {
+            let ddl: Vec<mysql::Row> = self
+                .conn
+                .query(format!("SHOW CREATE TABLE {}", qi(&child)))?;
+            let ddl = ddl
+                .first()
+                .and_then(|r| r.as_ref(1))
+                .map(text)
+                .unwrap_or_default();
+            if let Some(line) = fk_lines(&ddl)
+                .into_iter()
+                .find(|l| l.starts_with(&format!("CONSTRAINT {} ", qi(&fk))))
+            {
+                self.conn.query_drop(format!(
+                    "ALTER TABLE {} DROP FOREIGN KEY {}",
+                    qi(&child),
+                    qi(&fk)
+                ))?;
+                readd.push((child, line));
+            }
+        }
+        let mut pairs = vec![];
+        let mut old = vec![];
+        for (name, tmp, _) in &shadow {
+            if live.contains(name) {
+                let o = shadow_name(name, "old");
+                pairs.push(format!("{} TO {}", qi(name), qi(&o)));
+                old.push(o);
+            }
+            pairs.push(format!("{} TO {}", qi(tmp), qi(name)));
+        }
+        for name in gone.iter().filter(|n| live.contains(n)) {
+            let o = shadow_name(name, "old");
+            pairs.push(format!("{} TO {}", qi(name), qi(&o)));
+            old.push(o);
+        }
+        self.conn
+            .query_drop(format!("RENAME TABLE {}", pairs.join(", ")))
+            .context("could not swap the restored tables in")?;
+        for o in old {
+            self.conn
+                .query_drop(format!("DROP TABLE IF EXISTS {}", qi(&o)))?;
+        }
+        let own = shadow
+            .iter()
+            .flat_map(|(name, _, fks)| fks.iter().map(move |l| (name.clone(), l.clone())));
+        for (table, line) in own.chain(readd).collect::<Vec<_>>() {
+            if let Err(e) = self
+                .conn
+                .query_drop(format!("ALTER TABLE {} ADD {line}", qi(&table)))
+            {
+                notes.push(format!("{table}: could not put back {line}: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Triggers as they were at the savepoint: the ones dropped for the restore, the ones lost
+    /// with a rebuilt table, and the ones changed since.
+    fn put_triggers_back(&mut self, target: &Schema, notes: &mut Vec<String>) -> Result<()> {
+        let off = std::mem::take(&mut self.triggers_off);
+        let live = self.triggers()?;
+        let mut todo: Vec<(String, String)> = vec![];
+        for t in &target.tables {
+            let Some(parts) = &t.parts else {
+                // Saved before triggers were: put back only what the restore took off.
+                todo.extend(
+                    off.iter()
+                        .filter(|o| o.0 == t.name)
+                        .map(|o| (t.name.clone(), o.2.clone())),
+                );
+                continue;
+            };
+            let want: Vec<&str> = parts.iter().map(|p| p.1.as_str()).collect();
+            let here: Vec<&(String, String, String)> =
+                live.iter().filter(|l| l.0 == t.name).collect();
+            // Fire order matters, so a table whose triggers differ gets all of them again.
+            let same = here.len() == want.len() && here.iter().zip(&want).all(|(l, w)| l.2 == *w);
+            if same {
+                continue;
+            }
+            for (_, name, _) in here {
+                self.conn
+                    .query_drop(format!("DROP TRIGGER IF EXISTS {}", qi(name)))?;
+            }
+            todo.extend(want.iter().map(|w| (t.name.clone(), w.to_string())));
+        }
+        for (table, sql) in todo {
+            if let Err(e) = self.conn.query_drop(&sql) {
+                notes.push(format!("{table}: could not put a trigger back: {e}"));
+            }
+        }
+        Ok(())
     }
 }
 
