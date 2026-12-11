@@ -437,6 +437,12 @@ pub struct Mongo {
     db: Option<String>,
     /// Replacements waiting to be sent together: (namespace, _id, document).
     pending: Vec<(String, Vec<u8>, Vec<u8>)>,
+    /// The cluster time every collection of this save is read at, so they agree with each
+    /// other. None on a standalone server, which has no snapshots.
+    at: Option<Vec<u8>>,
+    /// When `at` was taken. Servers keep a snapshot about five minutes, so a long save reads
+    /// its later collections as they are now instead of failing.
+    at_since: Option<std::time::Instant>,
 }
 
 /// A document's `_id` (type byte first) and its bytes.
@@ -507,6 +513,8 @@ impl Mongo {
             w: connect_primary(&u)?,
             db: u.db.clone(),
             pending: vec![],
+            at: None,
+            at_since: None,
         })
     }
 
@@ -754,6 +762,17 @@ fn write_errors(reply: &[u8]) -> Vec<String> {
 
 impl Driver for Mongo {
     fn read(&mut self) -> Result<Schema> {
+        // A replica set or cluster stamps every reply with the time it was answered at.
+        self.at = self
+            .w
+            .run(cmd("ping", |b, n| b.i32(n, 1), "admin"))
+            .ok()
+            .and_then(|r| {
+                bson::get(&r, "operationTime")
+                    .filter(|e| e.t == 0x11)
+                    .map(|e| e.v.to_vec())
+            });
+        self.at_since = Some(std::time::Instant::now());
         self.schema()
     }
 
@@ -770,21 +789,55 @@ impl Driver for Mongo {
     ) -> Result<()> {
         let (db, coll) = split_ns(&t.id);
         let (db, coll) = (db.to_string(), coll.to_string());
-        let body = cmd(
-            "find",
-            |b, n| {
-                b.str(n, &coll)
-                    .doc("filter", &Builder::new().finish())
-                    .i32("batchSize", 1000)
-            },
-            &db,
-        );
-        self.cursor(&db, body, &mut |d| {
+        let find = |at: Option<&[u8]>| {
+            cmd(
+                "find",
+                |b, n| {
+                    let b = b
+                        .str(n, &coll)
+                        .doc("filter", &Builder::new().finish())
+                        .i32("batchSize", 1000);
+                    match at {
+                        Some(ts) => b.doc(
+                            "readConcern",
+                            &Builder::new()
+                                .str("level", "snapshot")
+                                .raw("atClusterTime", 0x11, ts)
+                                .finish(),
+                        ),
+                        None => b,
+                    }
+                },
+                &db,
+            )
+        };
+        let mut each = |d: &[u8]| -> Result<()> {
             let id = bson::get(d, "_id")
                 .with_context(|| format!("{} has a document without an _id", t.name))?;
             let row = vec![Val::Bytes(id_val(&id)), Val::Bytes(d.to_vec())];
             f(local_bucket(&row[..1]), row)
-        })
+        };
+        if self
+            .at_since
+            .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(120))
+        {
+            self.at = None;
+        }
+        if let Some(at) = self.at.clone() {
+            let mut seen = false;
+            let r = self.cursor(&db, find(Some(&at)), &mut |d| {
+                seen = true;
+                each(d)
+            });
+            match r {
+                Ok(()) => return Ok(()),
+                // Snapshots not offered here, or this read took longer than the server keeps
+                // them: read the rest as they are now.
+                Err(_) if !seen => self.at = None,
+                Err(e) => return Err(e),
+            }
+        }
+        self.cursor(&db, find(None), &mut each)
     }
 
     fn done_reading(&mut self) -> Result<()> {
