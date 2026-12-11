@@ -1082,18 +1082,32 @@ fn mongodb_goes_back_and_keeps_new_documents() {
 }
 
 /// A store undoable has no driver for, played by a folder outside git.
-/// Answers yes to `undo approve` the way a person would: in a terminal. `script` gives it one.
+/// Answers yes to `undo approve` the way a person would: in a terminal. Python's pty module
+/// gives it one, the same on Linux and macOS.
 #[cfg(unix)]
 fn approve_in_terminal(dir: &Path) -> String {
-    use std::io::Write;
-    let bin = env!("CARGO_BIN_EXE_undo");
-    let mut cmd = Command::new("script");
-    if cfg!(target_os = "linux") {
-        cmd.args(["-qec", &format!("'{bin}' approve"), "/dev/null"]);
-    } else {
-        cmd.args(["-q", "/dev/null", bin, "approve"]);
-    }
-    let mut child = cmd
+    const PTY: &str = r#"
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], "approve"])
+out, asked = b"", 0
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    out += data
+    while out.count(b"Type yes:") > asked:
+        asked += 1
+        os.write(fd, b"yes\n")
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace"))
+"#;
+    let out = Command::new("python3")
+        .args(["-c", PTY, env!("CARGO_BIN_EXE_undo")])
         .current_dir(dir)
         .env("NO_COLOR", "1")
         .env("UNDOABLE_NO_SCHEDULE", "1")
@@ -1102,17 +1116,8 @@ fn approve_in_terminal(dir: &Path) -> String {
             "UNDOABLE_CONFIG_DIR",
             dir.join(".git").join("undoable-test-config"),
         )
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"yes\nyes\nyes\n")
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
