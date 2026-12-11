@@ -52,6 +52,12 @@ pub struct Pg {
     views_todo: Vec<(String, String, String)>,
 }
 
+/// Fixed formats, so the same data always reads back as the same bytes. Set again inside every
+/// transaction: behind a pooler in transaction mode (pgbouncer, Supavisor) each transaction can
+/// run on another server connection, where settings made outside it do not exist.
+const FORMATS: &str = "SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO, MDY'; SET LOCAL IntervalStyle = 'postgres'; \
+     SET LOCAL extra_float_digits = 3; SET LOCAL bytea_output = 'hex'; SET LOCAL client_encoding = 'UTF8'";
+
 /// The table as SQL names it for its own rows: with ONLY when other tables inherit from it.
 fn rel(t: &Table) -> String {
     if t.only {
@@ -310,10 +316,7 @@ impl Pg {
             postgres::Client::connect(&url, tokio_postgres_rustls::MakeRustlsConnect::new(config))
                 .map_err(|e| anyhow::anyhow!("could not connect to Postgres: {e}"))?;
         // Fixed formats, so the same data always reads back as the same bytes.
-        client.batch_execute(
-            "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET IntervalStyle = 'postgres'; \
-             SET extra_float_digits = 3; SET bytea_output = 'hex'; SET client_encoding = 'UTF8'",
-        )?;
+        client.batch_execute(&FORMATS.replace("SET LOCAL", "SET"))?;
         Ok(Self {
             client,
             triggers_off: vec![],
@@ -1001,6 +1004,7 @@ impl Driver for Pg {
     fn read(&mut self) -> Result<Schema> {
         self.client
             .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
+        self.client.batch_execute(FORMATS)?;
         self.schema()
     }
 
@@ -1078,6 +1082,7 @@ impl Driver for Pg {
         notes: &mut Vec<String>,
     ) -> Result<HashMap<String, Shape>> {
         self.client.batch_execute("BEGIN")?;
+        self.client.batch_execute(FORMATS)?;
         // Owners and superusers can switch triggers and foreign key checks off for this
         // transaction. Otherwise triggers are switched off per table below.
         let quiet = self
