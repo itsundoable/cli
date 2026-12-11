@@ -264,6 +264,7 @@ fn table() -> Table {
         create: vec![],
         after: vec![],
         sig: "redis keys 1".into(),
+        ..Default::default()
     }
 }
 

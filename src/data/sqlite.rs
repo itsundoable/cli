@@ -165,6 +165,7 @@ impl Sqlite {
                 create: vec![sql.clone()],
                 after: vec![],
                 sig: norm(sql),
+                ..Default::default()
             });
         }
         Ok(schema)

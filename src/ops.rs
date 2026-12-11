@@ -321,6 +321,7 @@ fn restore_layers(
                 } else {
                     data::Seen::new()
                 };
+                let schema_changes = data::schema_changes(&cur_schema, &target_schema).len();
                 let mut drv = data::connect(project, db)?;
                 let r = data::restore(
                     drv.as_mut(),
@@ -331,8 +332,17 @@ fn restore_layers(
                     &seen,
                 )
                 .with_context(|| format!("putting database \"{name}\" back"))?;
-                let mut msg = if r.back == 0 {
+                let mut msg = if r.back == 0 && schema_changes == 0 {
                     "no changes".to_string()
+                } else if r.back == 0 {
+                    format!(
+                        "{schema_changes} schema {}",
+                        if schema_changes == 1 {
+                            "change"
+                        } else {
+                            "changes"
+                        }
+                    )
                 } else {
                     format!(
                         "{} {} back",
@@ -347,6 +357,16 @@ fn restore_layers(
                         }
                     )
                 };
+                if r.back > 0 && schema_changes > 0 {
+                    msg += &format!(
+                        ", {schema_changes} schema {}",
+                        if schema_changes == 1 {
+                            "change"
+                        } else {
+                            "changes"
+                        }
+                    );
+                }
                 if keep_new && r.kept > 0 {
                     msg += &format!(", {} new kept", r.kept);
                 }

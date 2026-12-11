@@ -127,8 +127,21 @@ impl Config {
                 _ => {}
             }
         }
+        // Save copies these and undo overwrites them, so a committed
+        // undoable.toml must not point outside the project.
+        let clean = |what: &str, p: &str| {
+            crate::files::clean(p).with_context(|| format!("{what} in {CONFIG_FILE}"))
+        };
         for p in &config.files.paths {
-            crate::files::clean(p)?;
+            clean("files.paths", p)?;
+        }
+        for p in &config.env.files {
+            clean("env.files", p)?;
+        }
+        for db in &config.database {
+            if let Some(p) = &db.path {
+                clean(&format!("database \"{}\" path", db.name), p)?;
+            }
         }
         Ok(config)
     }

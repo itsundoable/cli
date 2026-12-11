@@ -1076,6 +1076,40 @@ fn mongodb_goes_back_and_keeps_new_documents() {
 }
 
 /// A store undoable has no driver for, played by a folder outside git.
+/// Answers yes to `undo approve` the way a person would: in a terminal. `script` gives it one.
+#[cfg(unix)]
+fn approve_in_terminal(dir: &Path) -> String {
+    use std::io::Write;
+    let bin = env!("CARGO_BIN_EXE_undo");
+    let mut cmd = Command::new("script");
+    if cfg!(target_os = "linux") {
+        cmd.args(["-qec", &format!("'{bin}' approve"), "/dev/null"]);
+    } else {
+        cmd.args(["-q", "/dev/null", bin, "approve"]);
+    }
+    let mut child = cmd
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("UNDOABLE_NO_SCHEDULE", "1")
+        .env("UNDOABLE_NO_BACKGROUND", "1")
+        .env(
+            "UNDOABLE_CONFIG_DIR",
+            dir.join(".git").join("undoable-test-config"),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"yes\nyes\nyes\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[cfg(unix)]
 #[test]
 fn custom_sources_save_go_back_and_need_approval() {
@@ -1131,6 +1165,14 @@ fn custom_sources_save_go_back_and_need_approval() {
         "{toml}"
     );
     assert!(!toml.contains("tok_9f8e7d6c5b"));
+
+    // An agent adding a source does not approve it: nothing runs on save until the person says so.
+    assert!(added.contains("undo approve"), "{added}");
+    let out = undo(d, &["save", "not yet"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("undo approve"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("custom:store"));
+    let approved = approve_in_terminal(d);
+    assert!(approved.contains("store approved"), "{approved}");
 
     // Saved with the rest, and back after the "agent" wipes it.
     let out = ok(d, &["save", "before cleanup"]);
@@ -1283,6 +1325,7 @@ fn tables_whose_name_starts_with_sqlite_are_saved() {
     assert_eq!(body, "keep me");
 }
 
+#[cfg(unix)]
 #[test]
 fn an_undo_that_is_not_complete_exits_3() {
     use serde_json::json;
@@ -1302,6 +1345,7 @@ fn an_undo_that_is_not_complete_exits_3() {
         )],
     );
     assert!(text(&replies[0]).contains("Test export"), "{replies:?}");
+    approve_in_terminal(d);
     let id = ok(d, &["save", "before"])
         .split_whitespace()
         .nth(1)
@@ -1477,4 +1521,113 @@ fn unchanged_data_is_not_stored_again_and_small_changes_stay_exact() {
         .unwrap();
     assert_eq!((n, phone.as_str()), (3002, "1497"));
     assert!(ok(d, &["verify"]).contains("every block intact"));
+}
+
+/// What a migration or a careless agent does to a schema, besides rows: constraints, indexes,
+/// defaults, types, views, functions, partitions, inheritance. Needs UNDOABLE_TEST_PG.
+#[test]
+fn postgres_schema_objects_come_back() {
+    let Ok(base) = std::env::var("UNDOABLE_TEST_PG") else {
+        return;
+    };
+    let name = format!("undoable_schema_{}", std::process::id());
+    let psql = |db: &str, sql: &str| -> String {
+        let out = Command::new("psql")
+            .args([
+                "-X",
+                "-At",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--dbname",
+                &format!("{base}{db}"),
+                "-c",
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    psql("postgres", &format!("DROP DATABASE IF EXISTS {name}"));
+    psql("postgres", &format!("CREATE DATABASE {name}"));
+    let url = format!("{base}{name}");
+    psql(
+        &name,
+        "CREATE TYPE mood AS ENUM ('ok', 'sad');
+        CREATE TABLE users (id int PRIMARY KEY, email text NOT NULL, plan text DEFAULT 'free', CONSTRAINT users_email_key UNIQUE (email));
+        CREATE INDEX users_plan_idx ON users (plan);
+        CREATE TABLE posts (id int PRIMARY KEY, user_id int REFERENCES users(id), feel mood);
+        CREATE FUNCTION shout(t text) RETURNS text LANGUAGE sql AS $$ SELECT upper(t) $$;
+        CREATE VIEW loud AS SELECT id, shout(email) AS email FROM users;
+        CREATE TABLE events (id int, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+        CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+        CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+        CREATE TABLE parent (id int PRIMARY KEY, v text);
+        CREATE TABLE child (extra int) INHERITS (parent);
+        INSERT INTO users VALUES (1, 'a@x', 'pro'), (2, 'b@x', DEFAULT);
+        INSERT INTO posts VALUES (1, 1, 'ok'), (2, 2, 'sad');
+        INSERT INTO events VALUES (1, '2025-05-01'), (2, '2026-05-01');
+        INSERT INTO parent VALUES (1, 'p');
+        INSERT INTO child VALUES (2, 'c', 7);",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    ok(d, &["init"]);
+    let id = ok(d, &["save", "before"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+
+    let shape = |psql: &dyn Fn(&str, &str) -> String| {
+        psql(
+            &name,
+            "SELECT (SELECT string_agg(conname || '=' || pg_get_constraintdef(oid), ';' ORDER BY conname) FROM pg_constraint WHERE conrelid IN ('users'::regclass, 'posts'::regclass)),
+                    (SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'users'),
+                    (SELECT column_default FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'plan'),
+                    (SELECT string_agg(email, ',' ORDER BY id) FROM loud),
+                    (SELECT shout('x')),
+                    (SELECT string_agg(id::text || ':' || at, ',' ORDER BY id) FROM events),
+                    (SELECT string_agg(relname, ',' ORDER BY relname) FROM pg_class WHERE relispartition AND relkind = 'r'),
+                    (SELECT string_agg(id::text || v, ',' ORDER BY id) FROM ONLY parent),
+                    (SELECT string_agg(id::text || v, ',' ORDER BY id) FROM child),
+                    (SELECT string_agg(feel::text, ',' ORDER BY id) FROM posts)",
+        )
+    };
+    let before = shape(&psql);
+
+    // The damage.
+    psql(
+        &name,
+        "ALTER TABLE users DROP CONSTRAINT users_email_key;
+        ALTER TABLE users ADD CONSTRAINT short_email CHECK (length(email) < 100);
+        CREATE INDEX users_email_idx ON users (email);
+        DROP INDEX users_plan_idx;
+        ALTER TABLE users ALTER COLUMN plan SET DEFAULT 'trial';
+        CREATE OR REPLACE FUNCTION shout(t text) RETURNS text LANGUAGE sql AS $$ SELECT lower(t) $$;
+        DROP TABLE users CASCADE;
+        DROP TABLE posts; DROP TYPE mood;
+        DROP TABLE events_2026;
+        DROP TABLE events;
+        UPDATE parent SET v = 'changed';",
+    );
+    // Recreate users so the CASCADE-dropped FK and view are what is missing, not the table.
+    psql(
+        &name,
+        "CREATE TABLE users (id int PRIMARY KEY, email text NOT NULL, plan text DEFAULT 'trial');
+        INSERT INTO users VALUES (1, 'a@x', 'pro');",
+    );
+
+    let out = ok(d, &["to", &id]);
+    let after = shape(&psql);
+    assert_eq!(before, after, "{out}");
+    // Every row of the parent table once: none of the child's rows copied into it.
+    assert_eq!(psql(&name, "SELECT count(*) FROM ONLY parent"), "1");
+    assert!(ok(d, &["verify"]).contains("every block intact"));
+    psql("postgres", &format!("DROP DATABASE {name}"));
 }

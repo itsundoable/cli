@@ -8,8 +8,13 @@ use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Ends the cron line. `%` is escaped there too: cron turns a bare one into a line break even
+/// inside a shell comment.
 fn mark(project: &Project) -> String {
-    format!("# undoable:{}", project.root.display())
+    format!(
+        "# undoable:{}",
+        project.root.display().to_string().replace('%', "\\%")
+    )
 }
 
 /// Shell quoting, plus `%`, which cron would otherwise turn into a newline.

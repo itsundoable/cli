@@ -91,7 +91,7 @@ restore = "elasticdump --input={dir}/items.json --output=$ES_URL/items"
 env = ["ES_URL"]
 ```
 
-Or ask your agent to add it. Secrets stay in `.env`. Commands that arrive any other way, like in a pulled commit, only run after you approve them with `undo approve`.
+Or ask your agent to add it. Secrets stay in `.env`. Commands only run after you approve them with `undo approve` in your terminal, whether your agent added them or they arrived in a pulled commit, so nothing can plant a command that runs on every save.
 
 ## Commands
 

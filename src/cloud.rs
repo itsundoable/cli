@@ -225,25 +225,23 @@ pub fn project_name(project: &Project) -> String {
 /// The savepoint as the dashboard sees it: names and counts. Never contents, and never the
 /// hashes of stored blocks either.
 fn summary(sp: &Savepoint) -> serde_json::Value {
+    // Content hashes and stored copies say something about the data, so only names and counts
+    // go to the dashboard. `commit` stays: it is the project's own git history.
+    const HIDDEN: &[&str] = &[
+        "schema", "state", "lock", "digest", "root", "records", "file", "stored",
+    ];
     let mut v = serde_json::to_value(sp).unwrap_or_default();
     if let Some(layers) = v.get_mut("layers").and_then(|l| l.as_array_mut()) {
         for l in layers {
-            if l.get("layer").and_then(|x| x.as_str()) == Some("infra")
-                && let Some(o) = l.as_object_mut()
-            {
-                o.remove("state");
-                o.remove("lock");
-                continue;
-            }
-            if l.get("layer").and_then(|x| x.as_str()) != Some("data") {
-                continue;
-            }
-            if let Some(o) = l.as_object_mut() {
-                o.remove("schema");
-                if let Some(tables) = o.get_mut("tables").and_then(|t| t.as_array_mut()) {
-                    for t in tables {
+            let Some(o) = l.as_object_mut() else { continue };
+            o.retain(|k, _| !HIDDEN.contains(&k.as_str()));
+            for list in ["tables", "files"] {
+                if let Some(items) = o.get_mut(list).and_then(|t| t.as_array_mut()) {
+                    for t in items {
                         if let Some(t) = t.as_object_mut() {
-                            t.retain(|k, _| k == "name" || k == "rows");
+                            t.retain(|k, _| {
+                                matches!(k.as_str(), "name" | "rows" | "path" | "keys")
+                            });
                         }
                     }
                 }
@@ -251,6 +249,33 @@ fn summary(sp: &Savepoint) -> serde_json::Value {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod summary_tests {
+    #[test]
+    fn no_hashes_leave_the_machine() {
+        let sp: crate::store::Savepoint = serde_json::from_value(serde_json::json!({
+            "id": "sp_1", "message": "m", "created_at": "2026-01-01T00:00:00Z", "by": "you",
+            "automatic": false,
+            "layers": [
+                {"layer": "data", "name": "main", "kind": "postgres", "schema": "a1b2",
+                 "tables": [{"name": "users", "rows": 3, "root": "c3d4"}], "digest": "e5f6"},
+                {"layer": "files", "paths": ["uploads"], "root": "a7a7", "files": 2, "bytes": 9},
+                {"layer": "custom", "name": "s", "root": "b8b8", "files": 1, "bytes": 1},
+                {"layer": "dns", "provider": "cloudflare", "zone": "x.dev", "records": "c9c9", "count": 4},
+                {"layer": "env", "files": [{"path": ".env", "stored": "0_.env", "keys": 2}]}
+            ]
+        }))
+        .expect("a savepoint");
+        let out = super::summary(&sp).to_string();
+        for h in ["a1b2", "c3d4", "e5f6", "a7a7", "b8b8", "c9c9", "0_.env"] {
+            assert!(!out.contains(h), "{h} in {out}");
+        }
+        for kept in ["users", "uploads", "x.dev", ".env", "\"count\":4"] {
+            assert!(out.contains(kept), "{kept} missing from {out}");
+        }
+    }
 }
 
 pub fn send(creds: &Credentials, project: &str, sp: &Savepoint) -> Result<()> {

@@ -192,7 +192,7 @@ pub fn clean(rel: &str) -> Result<String> {
         || s.contains(':')
         || s.split('/').any(|p| p == ".." || p == "." || p.is_empty())
     {
-        bail!("files path \"{rel}\" must be a folder or file inside the project");
+        bail!("path \"{rel}\" must be a folder or file inside the project");
     }
     Ok(s.to_string())
 }

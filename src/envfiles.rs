@@ -14,16 +14,43 @@ pub fn parse(text: &str) -> BTreeMap<String, String> {
         }
         let line = line.strip_prefix("export ").unwrap_or(line);
         if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim();
-            let v = v
-                .strip_prefix('"')
-                .and_then(|x| x.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-                .unwrap_or(v);
-            out.insert(k.trim().to_string(), v.to_string());
+            out.insert(k.trim().to_string(), value(v.trim()).to_string());
         }
     }
     out
+}
+
+/// The value as dotenv reads it: quotes removed, and a ` # comment` after an
+/// unquoted value (or after the closing quote) dropped.
+fn value(v: &str) -> &str {
+    for q in ['"', '\'', '`'] {
+        if let Some(rest) = v.strip_prefix(q) {
+            // The closing quote, skipping \" inside double quotes.
+            let mut esc = false;
+            let close = rest.char_indices().find(|&(_, c)| {
+                let hit = c == q && !esc;
+                esc = q == '"' && c == '\\' && !esc;
+                hit
+            });
+            if let Some((i, _)) = close {
+                let (inner, after) = rest.split_at(i);
+                let after = after.get(q.len_utf8()..).unwrap_or("").trim_start();
+                if after.is_empty() || after.starts_with('#') {
+                    return inner;
+                }
+            }
+            return v;
+        }
+    }
+    let cut = v
+        .char_indices()
+        .zip(v.chars().skip(1))
+        .find(|&((_, c), next)| c.is_whitespace() && next == '#')
+        .map(|((i, _), _)| i);
+    match cut {
+        Some(i) => v.split_at(i).0.trim_end(),
+        None => v,
+    }
 }
 
 fn stored_name(i: usize, path: &str) -> String {
@@ -68,7 +95,12 @@ pub fn save(project: &Project, dir: &Path) -> Result<Layer> {
 pub fn restore(project: &Project, sp_dir: &Path, files: &[EnvFile]) -> Result<Vec<String>> {
     let mut changed = vec![];
     for f in files {
-        let dest = project.path(&f.path);
+        // Savepoints made before paths were checked could name anything.
+        let Ok(rel) = crate::files::clean(&f.path) else {
+            changed.push(format!("{} (skipped: outside the project)", f.path));
+            continue;
+        };
+        let dest = project.path(&rel);
         match &f.stored {
             Some(name) => {
                 let bytes = std::fs::read(sp_dir.join(name))?;
@@ -146,4 +178,23 @@ pub fn lookup(project: &Project, name: &str) -> Option<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::parse;
+
+    #[test]
+    fn inline_comments_are_not_part_of_the_value() {
+        let m = parse(
+            "A=postgres://u:p@h/db # main db\nB=\"x # y\" # note\nC='q'\nD=a#b\nE=\"say \\\"hi\\\"\"\nF=\nG=v\t# tab\n",
+        );
+        assert_eq!(m["A"], "postgres://u:p@h/db");
+        assert_eq!(m["B"], "x # y");
+        assert_eq!(m["C"], "q");
+        assert_eq!(m["D"], "a#b");
+        assert_eq!(m["E"], "say \\\"hi\\\"");
+        assert_eq!(m["F"], "");
+        assert_eq!(m["G"], "v");
+    }
 }

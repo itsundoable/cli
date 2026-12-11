@@ -655,6 +655,7 @@ impl Mongo {
                     create: vec![hex(&opts)],
                     after: indexes,
                     sig: "mongodb 1".into(),
+                    ..Default::default()
                 });
             }
         }

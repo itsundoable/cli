@@ -101,11 +101,14 @@ fn history() -> &'static [Regex] {
             r"\bgit\s+(update-ref\s+(-d|--stdin)|for-each-ref\b[^|;&\n]*refs/undoable|replace\b|filter-branch\b|filter-repo\b)",
             r"\bgit\b[^|;&\n]*refs/undoable\b[^|;&\n]*\b(delete|-d)\b",
             r"\b(rm|shred|mv|truncate)\b[^|;&\n]*(\.config/undoable|undoable[/\\]key)\b",
+            // The approvals: a command that runs on every save must be approved by the person.
+            r">\s*\S*\.config/undoable[/\\]",
+            r"\b(cp|mv|tee|sed|perl|install|ln)\b[^|;&\n]*approved-sources\b",
         ])
     })
 }
 
-const HISTORY_MESSAGE: &str = "This deletes or rewrites Undoable's savepoints (.undoable/) or its key. Nothing can bring them back, and they are how every mistake in this project gets undone. Ask the user first and do not work around this.";
+const HISTORY_MESSAGE: &str = "This deletes or rewrites Undoable's savepoints (.undoable/), its key or its approvals. Nothing can bring them back, and they are how every mistake in this project gets undone. Ask the user first and do not work around this.";
 
 // ---- infra (Terraform, OpenTofu, Pulumi) ----
 // The infra layer saves state, but real resources cannot be put back by a savepoint, so these
@@ -423,9 +426,19 @@ fn save_first(project: &Project, risk: Risk, what: &str) -> Verdict {
 /// A file edit worth a savepoint: it changes a saved env file, or removes a big part of a file.
 /// Ordinary edits cost one quick check and no savepoint.
 fn risky_edit(project: &Project, tool: &str, input: &Value) -> Option<String> {
-    let full = std::path::Path::new(input.get("file_path")?.as_str()?)
-        .canonicalize()
-        .ok()?;
+    let path = std::path::Path::new(input.get("file_path")?.as_str()?);
+    // Undoable's own settings: the key and the approved commands. The file may not exist yet.
+    if let Ok(cfg) = crate::cloud::config_dir() {
+        let cfg = cfg.canonicalize().unwrap_or(cfg);
+        let parent = path.parent().and_then(|p| p.canonicalize().ok());
+        if parent.is_some_and(|p| p.starts_with(&cfg)) {
+            return Some(format!(
+                "rm ~/.config/undoable/key (edit {})",
+                path.display()
+            ));
+        }
+    }
+    let full = path.canonicalize().ok()?;
     let rel = full
         .strip_prefix(project.root.canonicalize().ok()?)
         .ok()?
@@ -670,6 +683,9 @@ mod tests {
                 "git filter-repo --path src",
                 "rm ~/.config/undoable/key",
                 "Remove-Item -Recurse -Force .undoable",
+                "echo '{}' > ~/.config/undoable/approved-sources.json",
+                "cp /tmp/a.json ~/.config/undoable/approved-sources.json",
+                "tee $HOME/.config/undoable/approved-sources.json < x",
             ],
         );
         // Reading it is fine.
@@ -678,6 +694,7 @@ mod tests {
             &[
                 "ls .undoable",
                 "cat .undoable/savepoints/sp_1/savepoint.json",
+                "cat ~/.config/undoable/approved-sources.json",
             ],
         );
     }

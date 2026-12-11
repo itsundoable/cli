@@ -120,7 +120,7 @@ pub struct Col {
     pub insert_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Table {
     /// Name shown to people, unique in the database.
     pub name: String,
@@ -140,6 +140,14 @@ pub struct Table {
     pub after: Vec<String>,
     /// Same signature, same shape.
     pub sig: String,
+    /// What the table holds besides rows and columns (constraints, indexes, triggers, policies,
+    /// defaults, partitions), compared one by one: (key, SQL to create, SQL to drop, empty when
+    /// it must never be dropped). None in savepoints made before these were saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<(String, String, String)>>,
+    /// Other tables inherit from this one, so its own rows are read and written with ONLY.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only: bool,
 }
 
 impl Table {
@@ -176,6 +184,8 @@ pub enum Shape {
     Empty,
     /// Columns were added, removed or retyped in place.
     Altered,
+    /// Could not be created again (say a type it needs is gone): its rows are left out.
+    Gone,
 }
 
 pub trait Driver {
@@ -787,6 +797,10 @@ fn restore_inner(
             .find(|c| c.name == t.name)
             .zip(cstates.iter().find(|s| s.name == t.name));
         let shape = shapes.get(&t.name).copied().unwrap_or(Shape::Empty);
+        if shape == Shape::Gone {
+            out.skipped += tstate.rows;
+            continue;
+        }
         let old = seen.get(&t.name);
         // New unless this exact row was in an earlier savepoint and deleted before the target.
         let is_new = |key: &[u8], value: &[u8]| {
@@ -950,6 +964,60 @@ fn restore_inner(
     Ok(())
 }
 
+/// What changed in the schema besides columns, from `then` to `now`: "users: index x added".
+/// Only what both snapshots recorded is compared.
+pub fn schema_changes<'a>(then: &'a Schema, now: &'a Schema) -> Vec<String> {
+    let mut out = vec![];
+    let word = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (Some(_), None) => Some("removed"),
+        (None, Some(_)) => Some("added"),
+        (Some(x), Some(y)) if x != y => Some("changed"),
+        _ => None,
+    };
+    for t in &then.tables {
+        let Some(n) = now.tables.iter().find(|n| n.name == t.name) else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (&t.parts, &n.parts) else {
+            continue;
+        };
+        let mut keys: Vec<&str> = a.iter().chain(b).map(|p| p.0.as_str()).collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let get = |v: &'a [(String, String, String)]| -> Option<&'a str> {
+                v.iter().find(|p| p.0 == k).map(|p| p.1.as_str())
+            };
+            if let Some(w) = word(get(a), get(b)) {
+                out.push(format!("{}: {k} {w}", t.name));
+            }
+        }
+    }
+    // Objects only compared when both snapshots recorded them, so older savepoints say nothing.
+    let recorded = |s: &Schema| !s.extra.is_empty() || s.tables.iter().any(|t| t.parts.is_some());
+    if recorded(then) && recorded(now) {
+        let mut keys: Vec<(&str, &str)> = then
+            .extra
+            .iter()
+            .chain(&now.extra)
+            .map(|e| (e.0.as_str(), e.1.as_str()))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for (k, name) in keys {
+            let get = |v: &'a [(String, String, String)]| -> Option<&'a str> {
+                v.iter()
+                    .find(|e| e.0 == k && e.1 == name)
+                    .map(|e| e.2.as_str())
+            };
+            if let Some(w) = word(get(&then.extra), get(&now.extra)) {
+                out.push(format!("{k} {name} {w}"));
+            }
+        }
+    }
+    out
+}
+
 /// What changed per table between two snapshots, for `undo diff`.
 pub struct TableChange {
     pub name: String,
@@ -1054,6 +1122,30 @@ pub fn verify(objs: &Objects, schema_obj: &str, tables: &[TableState]) -> Result
         rows += n;
     }
     Ok((tables.len(), rows))
+}
+
+/// Decodes %XX escapes in a URL option value.
+pub(crate) fn percent_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(x)) => {
+                out.push(x);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

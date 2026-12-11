@@ -76,7 +76,7 @@ fn tools() -> Value {
         {
             "name": "undo_add_source",
             "title": "Protect more data",
-            "description": "Make savepoints also hold data Undoable has no driver for (Firestore, S3, a search index, an internal API): give a command that exports it into {dir} and one that imports it back from {dir}. Undoable runs the export once to test it, then adds it to undoable.toml. Use it when undo_status lists unprotected data, with the user's OK. Never put secret values in a command: use $VARIABLE and list its name in env; values are read from .env when the command runs. Command output is never shown.",
+            "description": "Make savepoints also hold data Undoable has no driver for (Firestore, S3, a search index, an internal API): give a command that exports it into {dir} and one that imports it back from {dir}. Undoable runs the export once to test it, then adds it to undoable.toml; the user then approves it with `undo approve` in their terminal before it is saved. Use it when undo_status lists unprotected data, with the user's OK. Never put secret values in a command: use $VARIABLE and list its name in env; values are read from .env when the command runs. Command output is never shown.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

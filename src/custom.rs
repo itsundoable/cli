@@ -461,7 +461,9 @@ pub fn toml_block(src: &CustomSource) -> String {
     t
 }
 
-/// Checks a new source, runs its export once, then adds it to `undoable.toml` and approves it.
+/// Checks a new source, runs its export once, then adds it to `undoable.toml`. It is not
+/// approved here: this is how an agent adds a source, and commands that run on every save
+/// from now on need the person, in a terminal (`undo approve`).
 /// The restore command is not run: that would overwrite live data with itself.
 pub fn add(project: &Project, src: CustomSource) -> Result<String> {
     if !valid_name(&src.name) {
@@ -508,10 +510,12 @@ pub fn add(project: &Project, src: CustomSource) -> Result<String> {
     toml::from_str::<crate::config::Config>(&text)
         .context("the new entry would break undoable.toml")?;
     std::fs::write(&path, text)?;
-    approve(project, &src)?;
     Ok(format!(
-        "Added custom source {}. Test export: {} {}, {}. It is part of every savepoint from now on. The restore command runs only when going back.",
+        "Added custom source {} to {}. Test export: {} {}, {}. It is not part of savepoints yet: \
+         its commands run on every save, so the user has to approve them first. Ask the user to \
+         run `undo approve` in their terminal; you cannot do it for them.",
         src.name,
+        crate::config::CONFIG_FILE,
         snap.files,
         if snap.files == 1 { "file" } else { "files" },
         files::size_text(snap.bytes)

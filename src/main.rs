@@ -539,11 +539,15 @@ fn diff_text(project: &Project, wanted: &str) -> Result<String> {
                 let then = data::load_schema(&objs, schema)?;
                 let now = ops::snapshot_now(project, &objs, name)?;
                 let changes = data::compare(&objs, (&then, tables), (&now.0, &now.1))?;
-                if changes.is_empty() {
+                let schema = data::schema_changes(&then, &now.0);
+                if changes.is_empty() && schema.is_empty() {
                     continue;
                 }
                 any = true;
                 say!(out, "\n{} {name}", ui::bold("db"));
+                for line in schema.iter().take(40) {
+                    say!(out, "  {} {line}", ui::warn("schema "));
+                }
                 for t in changes {
                     match (t.then, t.now) {
                         (None, Some(n)) => {

@@ -36,25 +36,42 @@ fn to_value(v: &Val) -> Value {
     }
 }
 
-/// Splits connection options out of the URL. Returns the URL without them and whether to use TLS.
-fn parse_url(url: &str) -> (String, Option<bool>) {
+/// TLS settings read from the URL.
+#[derive(Debug, Default, PartialEq)]
+struct Tls {
+    /// Some(true): TLS or nothing. Some(false): never. None: TLS when the server offers it.
+    on: Option<bool>,
+    /// A CA file for servers whose certificate is not from a public CA (RDS, self-hosted).
+    ca: Option<String>,
+}
+
+/// Splits connection options out of the URL. Returns the URL without them and the TLS settings.
+fn parse_url(url: &str) -> (String, Tls) {
     let url = url
         .strip_prefix("mariadb://")
         .map(|r| format!("mysql://{r}"))
         .unwrap_or_else(|| url.to_string());
     let Some((base, query)) = url.split_once('?') else {
-        return (url, None);
+        return (url, Tls::default());
     };
-    let mut tls = None;
+    let mut tls = Tls::default();
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let v = v.to_ascii_lowercase();
+        let lower = v.to_ascii_lowercase();
         match k.to_ascii_lowercase().as_str() {
             "ssl-mode" | "sslmode" | "ssl_mode" => {
-                tls = Some(!matches!(v.as_str(), "disabled" | "disable" | "false"))
+                tls.on = match lower.as_str() {
+                    "disabled" | "disable" | "false" => Some(false),
+                    "preferred" | "prefer" => None,
+                    _ => Some(true),
+                }
             }
             "sslaccept" | "ssl" | "tls" | "require_ssl" => {
-                tls = Some(!matches!(v.as_str(), "false" | "0" | "disabled"))
+                tls.on = Some(!matches!(lower.as_str(), "false" | "0" | "disabled"))
+            }
+            "ssl-ca" | "sslca" | "ssl_ca" | "sslrootcert" => {
+                tls.ca = Some(super::percent_decode(v));
+                tls.on.get_or_insert(true);
             }
             _ => {}
         }
@@ -84,20 +101,38 @@ impl Mysql {
         let (base, tls) = parse_url(url);
         let opts = mysql::Opts::from_url(&base)
             .map_err(|e| anyhow::anyhow!("the MySQL URL is not valid: {e}"))?;
-        let attempt = |tls: bool| {
+        let attempt = |on: bool| {
             let mut b = OptsBuilder::from_opts(opts.clone()).prefer_socket(false);
-            if tls {
-                b = b.ssl_opts(SslOpts::default());
+            if on {
+                let mut ssl = SslOpts::default();
+                if let Some(ca) = &tls.ca {
+                    ssl = ssl.with_root_cert_path(Some(std::path::PathBuf::from(ca)));
+                }
+                b = b.ssl_opts(ssl);
             }
             Conn::new(b)
         };
-        let conn = match tls {
+        let conn = match tls.on {
             Some(t) => attempt(t),
-            // Hosted servers get TLS. Local ones often do not have it.
+            // Local servers often have no TLS.
             None if is_local(&base) => attempt(false),
-            None => attempt(true).or_else(|_| attempt(false)),
+            // Hosted servers get TLS. Plain text only when the server says it has no TLS
+            // at all: a certificate that fails to check is an error, never a downgrade.
+            None => match attempt(true) {
+                Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)) => {
+                    attempt(false)
+                }
+                other => other,
+            },
         }
-        .map_err(|e| anyhow::anyhow!("could not connect to MySQL: {e}"))?;
+        .map_err(|e| {
+            let hint = if e.to_string().to_ascii_lowercase().contains("certificate") {
+                " (for a private CA add ?ssl-ca=/path/to/ca.pem to the URL)"
+            } else {
+                ""
+            };
+            anyhow::anyhow!("could not connect to MySQL: {e}{hint}")
+        })?;
         let mut me = Self { conn };
         me.conn.query_drop("SET NAMES utf8mb4")?;
         me.conn.query_drop("SET time_zone = '+00:00'")?;
@@ -232,6 +267,7 @@ impl Driver for Mysql {
                 sig: ddl.clone(),
                 create: vec![ddl],
                 after: vec![],
+                ..Default::default()
             });
         }
         Ok(schema)
@@ -414,11 +450,28 @@ mod tests {
     fn reads_tls_from_the_url() {
         assert_eq!(
             parse_url("mysql://u:p@aws.connect.psdb.cloud/db?sslaccept=strict"),
-            ("mysql://u:p@aws.connect.psdb.cloud/db".into(), Some(true))
+            (
+                "mysql://u:p@aws.connect.psdb.cloud/db".into(),
+                Tls {
+                    on: Some(true),
+                    ca: None
+                }
+            )
         );
         assert_eq!(
             parse_url("mariadb://u@localhost/db"),
-            ("mysql://u@localhost/db".into(), None)
+            ("mysql://u@localhost/db".into(), Tls::default())
+        );
+        assert_eq!(
+            parse_url("mysql://h/db?ssl-mode=PREFERRED").1,
+            Tls::default()
+        );
+        assert_eq!(
+            parse_url("mysql://h/db?ssl-ca=%2Fetc%2Frds.pem").1,
+            Tls {
+                on: Some(true),
+                ca: Some("/etc/rds.pem".into())
+            }
         );
         assert!(is_local("mysql://u:p@localhost:3306/db"));
         assert!(!is_local("mysql://u:p@aws.connect.psdb.cloud/db"));
