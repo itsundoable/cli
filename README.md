@@ -72,7 +72,7 @@ Going back is itself undoable. Your branches and commits are never touched.
 | | |
 |---|---|
 | **Code** | every file in the folder, except what `.gitignore` skips |
-| **Databases** | Postgres, MySQL, SQLite, Redis and MongoDB, including Supabase, Neon and PlanetScale |
+| **Databases** | Postgres, MySQL, SQLite, Redis and MongoDB, including Supabase, Neon and PlanetScale. Rows, plus constraints, indexes, triggers, views, functions and types |
 | **Files** | folders git ignores, like `uploads/` and `storage/` |
 | **Env files** | `.env` and friends, values never printed |
 | **Infra** | Terraform, OpenTofu and Pulumi state. Never applies anything: if real resources changed, `undo to` tells you to run `terraform plan` |
@@ -80,6 +80,8 @@ Going back is itself undoable. Your branches and commits are never touched.
 | **Anything else** | Firestore, S3, a search index: give a command to export it and one to import it |
 
 `undo scan` lists data your app uses that is not protected yet.
+
+Hosted databases are reached over TLS, and a certificate that fails its check stops the connection: it never falls back to plain text. For a private certificate authority, add `sslrootcert=/path/ca.pem` (Postgres) or `ssl-ca=/path/ca.pem` (MySQL) to the URL.
 
 ### Anything else
 
@@ -130,6 +132,9 @@ Yes. Claude Code and Cursor get hooks and the `undo mcp` server. Codex, Copilot,
 
 **Does saving often fill my disk?**
 No. Each savepoint only stores what changed since the last one, so a hundred savepoints of a big database cost little more than one.
+
+**Does every save read the whole database?**
+No. Postgres and MySQL tell undo which parts changed, and only those are read. A SQLite file that did not change is not read at all. Unchanged parts of the saved tree are reused as they are.
 
 **Can I leave?**
 Any time. Savepoints live in `.undoable/` in your project, and the CLI is open source.
