@@ -370,7 +370,10 @@ fn go_back(
         say(ui::dim("  Every other layer was left as it is."));
     }
     for note in &r.notes {
-        say(format!("{} {note}", ui::warn("!")));
+        match note.strip_prefix(data::INFO) {
+            Some(info) => say(format!("  {}", ui::dim(info))),
+            None => say(format!("{} {note}", ui::warn("!"))),
+        }
     }
     if r.problems > 0 {
         say(format!(

@@ -802,7 +802,8 @@ impl Driver for Mongo {
         for c in &live.tables {
             if !target.tables.iter().any(|t| t.id == c.id) {
                 notes.push(format!(
-                    "collection {} is new since the savepoint and was kept",
+                    "{}collection {} is new since the savepoint and was kept",
+                    super::INFO,
                     c.name
                 ));
             }
@@ -914,6 +915,22 @@ impl Driver for Mongo {
             bail!("{e}");
         }
         Ok(())
+    }
+
+    /// Replaces the documents now and reports a failure, so a document that did not go back
+    /// is retried and counted as skipped instead of as back.
+    fn update_many(&mut self, t: &Table, rows: &[Vec<Val>]) -> Result<()> {
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (ty, v) = id_of(&row[0])?;
+            let mut id = vec![ty];
+            id.extend_from_slice(v);
+            docs.push((id, doc_of(&row[1]).to_vec()));
+        }
+        match self.replace(&t.id, &docs)?.into_iter().next() {
+            Some(e) => bail!("{e}"),
+            None => Ok(()),
+        }
     }
 
     fn delete(&mut self, t: &Table, keys: &[Vec<Val>]) -> Result<()> {

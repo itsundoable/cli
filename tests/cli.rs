@@ -27,8 +27,10 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     let out = undo(dir, args);
     assert!(
         out.status.success(),
-        "undo {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "undo {args:?} failed ({:?}): {}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
     );
     String::from_utf8_lossy(&out.stdout).to_string()
 }

@@ -69,7 +69,14 @@ impl Objects {
         let tmp = dest.with_extension(format!("tmp{}", crate::offsite::hex(&r)));
         std::fs::write(&tmp, compressed)?;
         store::set_mode(&tmp, 0o400)?;
-        std::fs::rename(&tmp, &dest)?;
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            // Another save wrote the same object first (Windows will not rename over a
+            // read-only file). Same name, same bytes.
+            if !dest.is_file() {
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 

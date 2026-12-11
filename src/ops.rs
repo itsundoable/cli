@@ -373,12 +373,15 @@ fn restore_layers(
                 if r.skipped > 0 {
                     msg += &format!(", {} skipped", r.skipped);
                 }
-                if r.skipped > 0 || !r.notes.is_empty() {
+                if r.skipped > 0 || r.notes.iter().any(|n| !n.starts_with(data::INFO)) {
                     *problems += 1;
                 }
                 lines.push((format!("db {name}"), msg));
                 for n in r.notes {
-                    notes.push(format!("{name}: {n}"));
+                    notes.push(match n.strip_prefix(data::INFO) {
+                        Some(rest) => format!("{}{name}: {rest}", data::INFO),
+                        None => format!("{name}: {n}"),
+                    });
                 }
             }
             Layer::Sqlite {
@@ -426,6 +429,9 @@ fn restore_layers(
                 );
                 let (name, msg, n) = dns::restore(project, &objs, target, layer, current)?;
                 lines.push((name, msg));
+                if !n.is_empty() {
+                    *problems += 1;
+                }
                 notes.extend(n);
             }
             Layer::Postgres { name, file, .. } => {

@@ -604,7 +604,7 @@ fn write_entry(objs: &Objects, dest: &Path, entry: &Entry, now: Option<&Entry>) 
                 if std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
                     std::fs::remove_dir_all(dest)?;
                 }
-                std::fs::rename(&tmp, dest)?;
+                store::replace(&tmp, dest)?;
                 Ok(())
             })();
             if result.is_err() {

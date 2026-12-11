@@ -45,16 +45,23 @@ jobs:
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 30
+      mongo:
+        image: mongo:8
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping: 1}).ok'" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       UNDOABLE_TEST_PG: postgres://postgres:pw@127.0.0.1:5432/
       UNDOABLE_TEST_MYSQL: mysql://root:pw@127.0.0.1:3306/undoable_test
       UNDOABLE_TEST_REDIS: redis://127.0.0.1:6379/0
+      UNDOABLE_TEST_MONGO: mongodb://127.0.0.1:27017/
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y postgresql-client redis-tools
-      - run: cargo test --test cli -- postgres mysql redis
+      - run: npm install -g mongosh
+      - run: cargo test --test cli -- postgres mysql redis mongodb
 
   # No Python in the repository today; ruff keeps any helper script that gets added clean.
   ruff:

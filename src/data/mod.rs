@@ -192,6 +192,10 @@ pub enum Shape {
     Gone,
 }
 
+/// Starts a note that says what happened, not what went wrong: it does not make an undo
+/// incomplete.
+pub const INFO: &str = "\u{2139} ";
+
 pub trait Driver {
     /// Starts a consistent read and returns the schema.
     fn read(&mut self) -> Result<Schema>;

@@ -334,6 +334,27 @@ pub fn private_dir(path: &Path) -> Result<()> {
 }
 
 /// Writes a file even if an older copy is read only.
+/// Renames `tmp` over `dest`. Windows refuses to replace a read-only file, so on failure a
+/// read-only `dest` is made writable and the rename is tried once more.
+pub fn replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let Ok(meta) = fs::metadata(dest) else {
+                return Err(e);
+            };
+            if !meta.permissions().readonly() {
+                return Err(e);
+            }
+            let mut p = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            fs::set_permissions(dest, p)?;
+            fs::rename(tmp, dest)
+        }
+    }
+}
+
 pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

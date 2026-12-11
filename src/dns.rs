@@ -59,6 +59,14 @@ pub struct Record {
     pub data: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    /// Per record settings (like flatten_cname). A PUT without them would reset them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
+    /// Managed by Cloudflare (a Worker route, Email Routing): the API refuses changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl Record {
@@ -71,6 +79,8 @@ impl Record {
             && self.proxied == o.proxied
             && self.priority == o.priority
             && self.comment == o.comment
+            && self.tags == o.tags
+            && self.settings == o.settings
     }
 
     /// What the API takes to create or replace it.
@@ -88,6 +98,12 @@ impl Record {
         }
         if let Some(c) = &self.comment {
             b["comment"] = json!(c);
+        }
+        if let Some(t) = &self.tags {
+            b["tags"] = json!(t);
+        }
+        if let Some(s) = &self.settings {
+            b["settings"] = s.clone();
         }
         b
     }
@@ -109,6 +125,17 @@ impl Record {
             priority: v["priority"].as_u64(),
             data: v.get("data").filter(|d| d.is_object()).cloned(),
             comment: v["comment"].as_str().map(str::to_string),
+            tags: v["tags"].as_array().filter(|t| !t.is_empty()).map(|t| {
+                t.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            }),
+            settings: v
+                .get("settings")
+                .filter(|s| s.as_object().is_some_and(|o| !o.is_empty()))
+                .cloned(),
+            read_only: v["meta"]["read_only"].as_bool().unwrap_or(false)
+                || v["locked"].as_bool().unwrap_or(false),
             kind,
         })
     }
@@ -125,9 +152,12 @@ pub struct Plan {
     pub update: Vec<(String, Record)>,
     /// Records removed since.
     pub create: Vec<Record>,
+    /// Records Cloudflare manages, which differ but cannot be changed through the API.
+    pub skipped: Vec<Record>,
 }
 
 impl Plan {
+    /// Nothing to change. Managed records that differ are not counted: they cannot change.
     pub fn is_empty(&self) -> bool {
         self.delete.is_empty() && self.update.is_empty() && self.create.is_empty()
     }
@@ -154,6 +184,7 @@ pub fn plan(then: &[Record], now: &[Record]) -> Plan {
     for r in then {
         match now_ids.get(r.id.as_str()) {
             Some(cur) if cur.same(r) => {}
+            Some(cur) if cur.read_only || r.read_only => p.skipped.push(r.clone()),
             Some(_) => p.update.push((r.id.clone(), r.clone())),
             None => gone.push(r),
         }
@@ -162,6 +193,9 @@ pub fn plan(then: &[Record], now: &[Record]) -> Plan {
         .iter()
         .filter(|r| !then_ids.contains_key(r.id.as_str()))
         .collect();
+    p.skipped
+        .extend(added.iter().filter(|r| r.read_only).map(|r| (*r).clone()));
+    added.retain(|r| !r.read_only);
     // Deleted and made again with the same values: nothing to do.
     for g in gone {
         if let Some(i) = added.iter().position(|a| a.same(g)) {
@@ -443,21 +477,27 @@ pub fn diff(project: &Project, objs: &Objects, layer: &Layer) -> Result<Option<(
     Ok((!p.is_empty()).then(|| (dc.zone.clone(), p)))
 }
 
-fn apply(api: &dyn Api, p: &Plan) -> Result<()> {
+/// Runs the plan and returns what failed. One refused record does not stop the others: the
+/// removals may already have run, so stopping would leave the zone half way.
+fn apply(api: &dyn Api, p: &Plan) -> Vec<String> {
+    let mut failed = vec![];
     // Removals first, so a CNAME can come back where another record was added.
     for r in &p.delete {
-        api.delete(&r.id)
-            .with_context(|| format!("removing {}", r.show()))?;
+        if let Err(e) = api.delete(&r.id) {
+            failed.push(format!("could not remove {}: {e:#}", r.show()));
+        }
     }
     for (id, r) in &p.update {
-        api.update(id, r)
-            .with_context(|| format!("setting back {}", r.show()))?;
+        if let Err(e) = api.update(id, r) {
+            failed.push(format!("could not set back {}: {e:#}", r.show()));
+        }
     }
     for r in &p.create {
-        api.create(r)
-            .with_context(|| format!("putting back {}", r.show()))?;
+        if let Err(e) = api.create(r) {
+            failed.push(format!("could not put back {}: {e:#}", r.show()));
+        }
     }
-    Ok(())
+    failed
 }
 
 /// `undo to`: puts the zone back. `current` is the layer in the safety savepoint made a moment
@@ -499,8 +539,17 @@ pub fn restore(
         return Ok((name, "no changes".into(), vec![]));
     }
     let api = open(project, &dc)?;
-    apply(api.as_ref(), &p)?;
-    Ok((name, p.summary(), vec![]))
+    let mut notes: Vec<String> = apply(api.as_ref(), &p)
+        .into_iter()
+        .map(|f| format!("{name}: {f}"))
+        .collect();
+    notes.extend(p.skipped.iter().map(|r| {
+        format!(
+            "{name}: {} is managed by Cloudflare and was left as it is",
+            r.show()
+        )
+    }));
+    Ok((name, p.summary(), notes))
 }
 
 // ---------- undo init ----------
@@ -577,6 +626,9 @@ mod tests {
             priority: None,
             data: None,
             comment: None,
+            tags: None,
+            settings: None,
+            read_only: false,
         }
     }
 
@@ -649,11 +701,30 @@ mod tests {
         let then = vec![rec("1", "CNAME", "app.example.com", "x.example.net")];
         let now = vec![rec("2", "A", "app.example.com", "1.2.3.4")];
         let api = Fake::default();
-        apply(&api, &plan(&then, &now)).unwrap();
+        assert!(apply(&api, &plan(&then, &now)).is_empty());
         assert_eq!(
             *api.log.borrow(),
             vec!["delete 2", "create app.example.com"]
         );
+    }
+
+    #[test]
+    fn managed_records_are_left_and_tags_count() {
+        let mut worker = rec("9", "AAAA", "api.example.com", "100::");
+        worker.read_only = true;
+        let mut tagged = rec("1", "A", "example.com", "1.2.3.4");
+        tagged.tags = Some(vec!["team:web".into()]);
+        let then = vec![tagged.clone()];
+        let mut untagged = tagged.clone();
+        untagged.tags = None;
+        let p = plan(&then, &[untagged, worker]);
+        assert_eq!(p.update.len(), 1);
+        assert_eq!(
+            p.update[0].1.body()["tags"],
+            serde_json::json!(["team:web"])
+        );
+        assert!(p.delete.is_empty());
+        assert_eq!(p.skipped.len(), 1);
     }
 
     #[test]
