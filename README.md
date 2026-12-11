@@ -144,3 +144,7 @@ Any time. Savepoints live in `.undoable/` in your project, and the CLI is open s
 ```bash
 cargo test
 ```
+
+## License
+
+[Apache-2.0](LICENSE). Use it, change it, ship it in your company's tools.

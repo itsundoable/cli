@@ -172,6 +172,7 @@ jobs:
         if: env.NODE_AUTH_TOKEN != '' || env.NPM_PUBLISH == 'true'
         run: |
           npm install -g npm@latest
+          cp LICENSE npm/LICENSE
           cd npm
           version="${TAG#v}"
           if npm view "undo-cli@$version" version >/dev/null 2>&1; then

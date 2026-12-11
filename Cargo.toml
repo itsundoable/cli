@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Savepoints and undo for your whole app: code, database and env files."
 repository = "https://github.com/itsundoable/undo-cli"
+license = "Apache-2.0"
 publish = false
 
 [[bin]]

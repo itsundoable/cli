@@ -3,6 +3,7 @@
   "version": "0.3.0",
   "description": "Savepoints and undo for your whole app: code, database and env files. Run: npx undo-cli init",
   "homepage": "https://undoable.dev",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/itsundoable/undo-cli.git"
@@ -11,7 +12,8 @@
     "undo": "bin/undo.js"
   },
   "files": [
-    "bin"
+    "bin",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18"

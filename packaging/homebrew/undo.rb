@@ -3,6 +3,7 @@
 class Undo < Formula
   desc "Savepoints and undo for your whole app: code, database and env files"
   homepage "https://undoable.dev"
+  license "Apache-2.0"
   version "@VERSION@"
 
   on_macos do
